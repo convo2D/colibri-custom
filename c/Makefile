@@ -1000,6 +1000,10 @@ fp8-bench: fp8_bench$(EXE)
 olmoe$(EXE): olmoe.c cli_args.h st.h json.h compat.h sample.h tok.h tok_unicode.h tok_unicode_o200k.h omp_tune.h route_trace.h serve_codec.h
 	$(CC) $(NOCUDA_CFLAGS) olmoe.c -o olmoe$(EXE) $(NOCUDA_LDFLAGS)
 
+# Gemma 3 1B engine (google/gemma-3-1b-it)
+gemma3$(EXE): gemma3.c cli_args.h st.h json.h compat.h sample.h tok.h tok_unicode.h tok_unicode_o200k.h omp_tune.h route_trace.h serve_codec.h
+	$(CC) $(NOCUDA_CFLAGS) gemma3.c -o gemma3$(EXE) $(NOCUDA_LDFLAGS)
+
 # Qwen3.6-35B-A3B engine (hybrid Gated Attention + Gated DeltaNet + streaming
 # MoE). With CUDA=1 the optional VRAM expert tier (qwen36_tier.c) is compiled
 # in and reuses the shared CUDA backend; without it the engine is CPU-only

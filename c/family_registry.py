@@ -431,6 +431,40 @@ def _glm53_dense_in_ram(on_disk_bytes):
     return int(on_disk_bytes * per_parameter / 2.0)      # il file e' BF16
 
 
+def _gemma3_dense_in_ram(on_disk_bytes):
+    import os
+    try:
+        bits = int(os.environ.get("GEMMA3_BITS", "32"))
+    except ValueError:
+        bits = 32
+    per_parameter = {4: 0.5625, 8: 1.0, 32: 4.0}.get(bits, 4.0)
+    return int(on_disk_bytes * per_parameter / 2.0)
+
+
+def _gemma3_geometry(config, context, _model_dir):
+    """Gemma 3 1B: 26 layers with interleaved 5:1 hybrid attention (5 sliding window
+    layers of size W=512 + 1 global layer).
+
+    Global layers scale linearly with context (1 KV head * 256 head_dim * 2 * 4 bytes).
+    Sliding window layers use a circular buffer bounded at sliding_window (default 512).
+    """
+    layers = _required_int(config, "num_hidden_layers", "gemma3")
+    hidden = _required_int(config, "hidden_size", "gemma3")
+    kv_heads = _required_int(config, "num_key_value_heads", "gemma3")
+    head_dim = _required_int(config, "head_dim", "gemma3")
+    sliding_window = _optional_int(config, "sliding_window", 512)
+    sliding_pattern = _optional_int(config, "sliding_window_pattern", 6)
+
+    global_layers = layers // sliding_pattern
+    sliding_layers = layers - global_layers
+
+    global_kv = global_layers * context * kv_heads * head_dim * 2 * 4
+    fixed_kv = sliding_layers * min(context, sliding_window) * kv_heads * head_dim * 2 * 4
+
+    workspace = (hidden + _optional_int(config, "intermediate_size", 6912)) * 4
+    return PlannerGeometry(global_kv, fixed_kv, workspace, 1)
+
+
 def _glm53_geometry(config, context, _model_dir):
     """GLM-5.3-Flash: 34 layer KDA ricorrenti piu' 11 layer MLA con DSA.
 
@@ -688,6 +722,7 @@ _QWEN38_FUSED_EXPERT = re.compile(
     r"^(?:model\.)?(?:language_model\.)?layers\.(\d+)\.mlp\.experts\."
     r"(gate_up_proj|down_proj)$"
 )
+_GEMMA3_EXPERT = re.compile(r"$^")
 
 
 def _individual_expert_inventory(pattern):
@@ -1132,6 +1167,32 @@ FAMILIES = (
         capabilities=FamilyCapabilities(True, False, False, True),
         has_gateway_adapter=True,
         has_cli_adapter=True,
+    ),
+    FamilyDescriptor(
+        id="gemma3",
+        model_types=("gemma3", "gemma3_text"),
+        display_name="Gemma 3 1B",
+        display_scale="1B",
+        engine_artifact="gemma3",
+        engine_aliases=(),
+        engine_group="gemma3",
+        internal_arch="gemma3",
+        build_target="gemma3",
+        process_names=("gemma3",),
+        default_model_id="gemma-3-1b-it",
+        cli_adapter="gemma3",
+        gateway_adapter="gemma3",
+        planner_id="gemma3_hybrid",
+        dense_load_ratio=_gemma3_dense_in_ram,
+        planner_geometry=_gemma3_geometry,
+        planner_unsupported_reason="",
+        expert_inventory=_individual_expert_inventory(_GEMMA3_EXPERT),
+        config_section="text_config",
+        limits=FamilyLimits(8192, 200000, 1024, 16384, 1, 8, "GEMMA3_MAXT"),
+        capabilities=FamilyCapabilities(True, False, False, False),
+        has_gateway_adapter=True,
+        has_cli_adapter=True,
+        tune_prompt_template="<start_of_turn>user\n{prompt}<end_of_turn>\n<start_of_turn>model\n",
     ),
 )
 
