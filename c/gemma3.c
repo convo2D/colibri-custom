@@ -293,31 +293,52 @@ static void gemma3_forward_token(Model *m, int token_id, int pos, float *logits,
     }
 }
 
+/* ---------- JSON Helpers ---------- */
+static int j_get_int(jval *obj, const char *key, int def) {
+    jval *v = json_get(obj, key);
+    return (v && v->t == J_NUM) ? (int)v->num : def;
+}
+
+static float j_get_float(jval *obj, const char *key, float def) {
+    jval *v = json_get(obj, key);
+    return (v && v->t == J_NUM) ? (float)v->num : def;
+}
+
 /* ---------- checkpoint loader ---------- */
 static void load_gemma3_model(Model *m, const char *model_dir) {
     char cfg_path[1024];
     snprintf(cfg_path, sizeof(cfg_path), "%s/config.json", model_dir);
-    char *cfg_json = read_file(cfg_path);
-    if (!cfg_json) { fprintf(stderr, "Error: cannot read config.json at %s\n", cfg_path); exit(1); }
+    FILE *f = fopen(cfg_path, "rb");
+    if (!f) { perror(cfg_path); exit(1); }
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (n < 0 || n > (256L << 20)) { fprintf(stderr, "%s: invalid config size\n", cfg_path); exit(1); }
+    char *buf = malloc((size_t)n + 1);
+    if (!buf) { fprintf(stderr, "OOM reading %s\n", cfg_path); exit(1); }
+    if (fread(buf, 1, (size_t)n, f) != (size_t)n) { fprintf(stderr, "%s: short read\n", cfg_path); exit(1); }
+    buf[n] = 0;
+    fclose(f);
 
-    /* Parse text_config or root */
-    char *tc = json_get_object(cfg_json, "text_config");
-    const char *src = tc ? tc : cfg_json;
+    char *arena = NULL;
+    jval *root = json_parse(buf, &arena);
+    jval *tc = json_get(root, "text_config");
+    jval *src = tc ? tc : root;
 
-    m->c.hidden = json_get_int(src, "hidden_size", 1152);
-    m->c.n_layers = json_get_int(src, "num_hidden_layers", 26);
-    m->c.n_heads = json_get_int(src, "num_attention_heads", 4);
-    m->c.n_kv_heads = json_get_int(src, "num_key_value_heads", 1);
-    m->c.head_dim = json_get_int(src, "head_dim", 256);
-    m->c.inter = json_get_int(src, "intermediate_size", 6912);
-    m->c.vocab = json_get_int(src, "vocab_size", 262144);
-    m->c.sliding_window = json_get_int(src, "sliding_window", 512);
-    m->c.sliding_pattern = json_get_int(src, "sliding_window_pattern", 6);
-    m->c.theta = json_get_float(src, "rope_theta", 10000.0f);
-    m->c.eps = json_get_float(src, "rms_norm_eps", 1e-6f);
-    m->c.query_pre_attn_scalar = json_get_float(src, "query_pre_attn_scalar", 1.0f / sqrtf((float)m->c.head_dim));
-    m->c.attn_softcap = json_get_float(src, "attn_logit_softcapping", 0.0f);
-    m->c.final_softcap = json_get_float(src, "final_logit_softcapping", 0.0f);
+    m->c.hidden = j_get_int(src, "hidden_size", 1152);
+    m->c.n_layers = j_get_int(src, "num_hidden_layers", 26);
+    m->c.n_heads = j_get_int(src, "num_attention_heads", 4);
+    m->c.n_kv_heads = j_get_int(src, "num_key_value_heads", 1);
+    m->c.head_dim = j_get_int(src, "head_dim", 256);
+    m->c.inter = j_get_int(src, "intermediate_size", 6912);
+    m->c.vocab = j_get_int(src, "vocab_size", 262144);
+    m->c.sliding_window = j_get_int(src, "sliding_window", 512);
+    m->c.sliding_pattern = j_get_int(src, "sliding_window_pattern", 6);
+    m->c.theta = j_get_float(src, "rope_theta", 10000.0f);
+    m->c.eps = j_get_float(src, "rms_norm_eps", 1e-6f);
+    m->c.query_pre_attn_scalar = j_get_float(src, "query_pre_attn_scalar", 1.0f / sqrtf((float)m->c.head_dim));
+    m->c.attn_softcap = j_get_float(src, "attn_logit_softcapping", 0.0f);
+    m->c.final_softcap = j_get_float(src, "final_logit_softcapping", 0.0f);
     m->c.embed_scale = sqrtf((float)m->c.hidden);
 
     const char *maxt_env = getenv("GEMMA3_MAXT");
@@ -325,23 +346,24 @@ static void load_gemma3_model(Model *m, const char *model_dir) {
     if (m->c.max_t > 200000) m->c.max_t = 200000;
     if (m->c.max_t < m->c.sliding_window) m->c.max_t = m->c.sliding_window;
 
-    if (tc) free(tc);
-    free(cfg_json);
+    json_free(root);
+    free(buf);
+    free(arena);
 
     /* Open safetensors shards */
-    st_open_shards(&m->S, model_dir);
+    st_init(&m->S, model_dir);
 
     /* Allocate global weights */
     m->embed = falloc((int64_t)m->c.vocab * m->c.hidden);
-    st_read_f32(&m->S, "model.embed_tokens.weight", m->embed, (int64_t)m->c.vocab * m->c.hidden);
+    st_read_f32(&m->S, "model.embed_tokens.weight", m->embed, 0);
 
     m->final_norm = falloc(m->c.hidden);
-    st_read_f32(&m->S, "model.norm.weight", m->final_norm, m->c.hidden);
+    st_read_f32(&m->S, "model.norm.weight", m->final_norm, 0);
 
     /* Tied LM head check */
-    if (st_find_tensor(&m->S, "lm_head.weight") >= 0) {
+    if (st_has(&m->S, "lm_head.weight")) {
         m->lm_head = falloc((int64_t)m->c.vocab * m->c.hidden);
-        st_read_f32(&m->S, "lm_head.weight", m->lm_head, (int64_t)m->c.vocab * m->c.hidden);
+        st_read_f32(&m->S, "lm_head.weight", m->lm_head, 0);
         m->tied_head = 0;
     } else {
         m->lm_head = m->embed; /* Tied head */
@@ -361,7 +383,7 @@ static void load_gemma3_model(Model *m, const char *model_dir) {
         #define LOAD_L(name, ptr, count) \
             snprintf(key, sizeof(key), "model.layers.%d." name, l); \
             ptr = falloc(count); \
-            st_read_f32(&m->S, key, ptr, count);
+            st_read_f32(&m->S, key, ptr, 0);
 
         LOAD_L("input_layernorm.weight", L->in_ln, m->c.hidden);
         LOAD_L("post_attention_layernorm.weight", L->post_attn_ln, m->c.hidden);
@@ -414,7 +436,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    omp_tune_init();
+    coli_omp_tune_threads("gemma3");
 
     Model m;
     memset(&m, 0, sizeof(m));
@@ -440,11 +462,11 @@ int main(int argc, char **argv) {
     float *logits = falloc(m.c.vocab);
 
     /* Load Tokenizer */
-    Tokenizer tok;
+    Tok tok;
     memset(&tok, 0, sizeof(tok));
     char tok_path[1024];
     snprintf(tok_path, sizeof(tok_path), "%s/tokenizer.json", model_dir);
-    tok_load_file(&tok, tok_path);
+    tok_load(&tok, tok_path);
 
     int is_chat = (getenv("CHAT") != NULL && atoi(getenv("CHAT")) == 1);
     int is_serve = (getenv("SERVE") != NULL && atoi(getenv("SERVE")) == 1);
@@ -461,19 +483,16 @@ int main(int argc, char **argv) {
             .allow_extension_bytes = 1,
             .allow_prefix_hint = 0
         };
-        char header[4096];
-        uint8_t payload[65536];
 
         while (1) {
             ColiServeCommand cmd;
-            int rr = coli_serve_read_frame(stdin, &prof, header, sizeof(header),
-                                          payload, sizeof(payload), &cmd);
+            ColiServeReadResult rr = coli_serve_read_command(stdin, &prof, &cmd);
             if (rr == COLI_SERVE_READ_EOF) break;
             if (rr != COLI_SERVE_READ_OK) continue;
 
             if (cmd.kind == COLI_SERVE_COMMAND_SUBMIT) {
                 int prompt_tokens[4096];
-                int n_tokens = tok_encode(&tok, (const char *)payload, prompt_tokens, 4096);
+                int n_tokens = tok_encode(&tok, (const char *)cmd.payload, (int)cmd.payload_bytes, prompt_tokens, 4096);
                 int gen_limit = cmd.max_tokens > 0 ? cmd.max_tokens : 512;
 
                 /* Prefill */
@@ -488,9 +507,10 @@ int main(int argc, char **argv) {
                 int pos = n_tokens;
 
                 while (gen_count < gen_limit && pos < m.c.max_t) {
-                    const char *piece = tok_decode_one(&tok, cur_tok);
-                    if (piece) {
-                        coli_serve_emit_token(stdout, cmd.id, cur_tok, piece);
+                    char piece[512];
+                    int plen = tok_decode(&tok, &cur_tok, 1, piece, sizeof(piece));
+                    if (plen > 0) {
+                        coli_serve_write_data(stdout, cmd.id, piece, (size_t)plen);
                     }
                     if (cur_tok == 1 || cur_tok == 107) break; /* EOS / end_of_turn */
 
@@ -500,8 +520,17 @@ int main(int argc, char **argv) {
                     pos++;
                     gen_count++;
                 }
-                coli_serve_emit_done(stdout, cmd.id, "stop");
+                ColiServeDone done = {
+                    .completion_tokens = gen_count,
+                    .tokens_per_second = 0.0,
+                    .cache_hit_percent = 0.0,
+                    .rss_gb = rss_gb(),
+                    .prompt_tokens = n_tokens,
+                    .length_limited = (pos >= m.c.max_t)
+                };
+                coli_serve_write_done(stdout, cmd.id, &done);
             }
+            coli_serve_command_dispose(&cmd);
         }
         return 0;
     }
@@ -522,7 +551,7 @@ int main(int argc, char **argv) {
             snprintf(formatted, sizeof(formatted), "<start_of_turn>user\n%s<end_of_turn>\n<start_of_turn>model\n", line);
 
             int prompt_tokens[4096];
-            int n_tokens = tok_encode(&tok, formatted, prompt_tokens, 4096);
+            int n_tokens = tok_encode(&tok, formatted, (int)strlen(formatted), prompt_tokens, 4096);
 
             for (int i = 0; i < n_tokens; i++) {
                 gemma3_forward_token(&m, prompt_tokens[i], pos++, logits,
@@ -535,8 +564,9 @@ int main(int argc, char **argv) {
 
             while (gen_count < max_tokens && pos < m.c.max_t) {
                 if (cur_tok == 1 || cur_tok == 107) break;
-                const char *piece = tok_decode_one(&tok, cur_tok);
-                if (piece) printf("%s", piece);
+                char piece[512];
+                int plen = tok_decode(&tok, &cur_tok, 1, piece, sizeof(piece));
+                if (plen > 0) fwrite(piece, 1, plen, stdout);
 
                 gemma3_forward_token(&m, cur_tok, pos++, logits,
                                      x, xb, q, k, v, attn_out, gate, up, mlp_act, down);
@@ -553,7 +583,7 @@ int main(int argc, char **argv) {
         char formatted[8192];
         snprintf(formatted, sizeof(formatted), "<start_of_turn>user\n%s<end_of_turn>\n<start_of_turn>model\n", prompt_arg);
         int prompt_tokens[4096];
-        int n_tokens = tok_encode(&tok, formatted, prompt_tokens, 4096);
+        int n_tokens = tok_encode(&tok, formatted, (int)strlen(formatted), prompt_tokens, 4096);
 
         for (int p = 0; p < n_tokens; p++) {
             gemma3_forward_token(&m, prompt_tokens[p], p, logits,
@@ -566,8 +596,9 @@ int main(int argc, char **argv) {
 
         while (gen_count < max_tokens && pos < m.c.max_t) {
             if (cur_tok == 1 || cur_tok == 107) break;
-            const char *piece = tok_decode_one(&tok, cur_tok);
-            if (piece) printf("%s", piece);
+            char piece[512];
+            int plen = tok_decode(&tok, &cur_tok, 1, piece, sizeof(piece));
+            if (plen > 0) fwrite(piece, 1, plen, stdout);
 
             gemma3_forward_token(&m, cur_tok, pos++, logits,
                                  x, xb, q, k, v, attn_out, gate, up, mlp_act, down);
@@ -579,3 +610,4 @@ int main(int argc, char **argv) {
 
     return 0;
 }
+
