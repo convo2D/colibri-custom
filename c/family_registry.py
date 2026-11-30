@@ -465,6 +465,43 @@ def _gemma3_geometry(config, context, _model_dir):
     return PlannerGeometry(global_kv, fixed_kv, workspace, 1)
 
 
+def _gemma4_dense_in_ram(on_disk_bytes):
+    import os
+    try:
+        bits = int(os.environ.get("GEMMA4_BITS", "4"))
+    except ValueError:
+        bits = 4
+    per_parameter = {4: 0.5625, 8: 1.0, 16: 2.0, 32: 4.0}.get(bits, 0.5625)
+    return int(on_disk_bytes * per_parameter / 2.0)
+
+
+def _gemma4_geometry(config, context, _model_dir):
+    """Gemma 4 (Dense + MoE): hybrid sliding-window ring + global attention."""
+    layers = _required_int(config, "num_hidden_layers", "gemma4")
+    hidden = _required_int(config, "hidden_size", "gemma4")
+    kv_heads = _required_int(config, "num_key_value_heads", "gemma4")
+    head_dim = _required_int(config, "head_dim", "gemma4")
+    global_head_dim = _optional_int(config, "global_head_dim", head_dim, minimum=1)
+    sliding_window = _optional_int(config, "sliding_window", 512, minimum=1)
+
+    layer_types = config.get("layer_types")
+    if isinstance(layer_types, list) and layer_types:
+        global_layers = sum(1 for t in layer_types[:layers] if t == "full_attention")
+        sliding_layers = layers - global_layers
+    else:
+        sliding_pattern = _optional_int(config, "sliding_window_pattern", 6, minimum=1)
+        global_layers = layers // sliding_pattern
+        sliding_layers = layers - global_layers
+
+    global_kv = global_layers * context * kv_heads * global_head_dim * 2 * 4
+    fixed_kv = sliding_layers * min(context, sliding_window) * kv_heads * head_dim * 2 * 4
+
+    intermediate = _optional_int(config, "intermediate_size", hidden * 4, minimum=1)
+    moe_intermediate = _optional_int(config, "moe_intermediate_size", 0)
+    workspace = (hidden + max(intermediate, moe_intermediate)) * 4
+    return PlannerGeometry(global_kv, fixed_kv, workspace, 1)
+
+
 def _glm53_geometry(config, context, _model_dir):
     """GLM-5.3-Flash: 34 layer KDA ricorrenti piu' 11 layer MLA con DSA.
 
@@ -723,6 +760,20 @@ _QWEN38_FUSED_EXPERT = re.compile(
     r"(gate_up_proj|down_proj)$"
 )
 _GEMMA3_EXPERT = re.compile(r"$^")
+_GEMMA4_EXPERT = re.compile(
+    r"^(?:model\.)?(?:language_model\.)?layers\.(\d+)\.mlp\.experts\.(\d+)\."
+    r"(?:gate_proj|up_proj|down_proj)\.(?:weight|scales)$"
+)
+
+
+def _gemma4_resident_inventory(name, size, _config, dtype=None):
+    if (name.startswith("model.visual.") or
+            name.startswith("vision_tower.") or
+            name.startswith("multi_modal_projector.") or
+            name.startswith("model.audio.") or
+            name.startswith("audio_tower.")):
+        return 0
+    return size
 
 
 def _individual_expert_inventory(pattern):
@@ -1190,6 +1241,34 @@ FAMILIES = (
         config_section="text_config",
         limits=FamilyLimits(8192, 200000, 1024, 16384, 1, 8, "GEMMA3_MAXT"),
         capabilities=FamilyCapabilities(True, False, False, False),
+        has_gateway_adapter=True,
+        has_cli_adapter=True,
+        tune_prompt_template="<start_of_turn>user\n{prompt}<end_of_turn>\n<start_of_turn>model\n",
+    ),
+    FamilyDescriptor(
+        id="gemma4",
+        model_types=("gemma4", "gemma4_text"),
+        display_name="Gemma 4",
+        display_scale="26B-A4B",
+        engine_artifact="gemma4",
+        engine_aliases=(),
+        engine_group="gemma4",
+        internal_arch="gemma4",
+        build_target="gemma4",
+        process_names=("gemma4",),
+        default_model_id="gemma-4",
+        cli_adapter="gemma4",
+        gateway_adapter="gemma4",
+        planner_id="gemma4_hybrid",
+        dense_load_ratio=_gemma4_dense_in_ram,
+        planner_geometry=_gemma4_geometry,
+        planner_unsupported_reason="",
+        expert_inventory=_individual_expert_inventory(_GEMMA4_EXPERT),
+        resident_inventory=_gemma4_resident_inventory,
+        config_section="text_config",
+        limits=FamilyLimits(8192, 262144, 1024, 16384, 1, 8, "GEMMA4_MAXT"),
+        capabilities=FamilyCapabilities(False, False, False, False),
+        supports_accelerator=False,
         has_gateway_adapter=True,
         has_cli_adapter=True,
         tune_prompt_template="<start_of_turn>user\n{prompt}<end_of_turn>\n<start_of_turn>model\n",

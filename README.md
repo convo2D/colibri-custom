@@ -20,8 +20,8 @@ hierarchy (AI memory multitiering).
 
 Eight families run today: **GLM-5.2** (744B), **GLM-5.3-Flash** (321B, with
 vision), **Inkling** (975B), **Kimi K3** (2.8T), **DeepSeek V4 Flash** (284B),
-**Qwen3.8-Flash-Next** (125B + 51B n-gram), **Qwen3.6** (35B-A3B) and
-**OLMoE** (7B) —
+**Qwen3.8-Flash-Next** (125B + 51B n-gram), **Qwen3.6** (35B-A3B),
+**OLMoE** (7B), **Gemma 3 1B** (1B), and **Gemma 4** (Dense &amp; 26B-A4B MoE) —
 one C file each, the same `coli chat` / `coli serve` / `coli web` front end.
 [Full roster ↓](#other-supported-models)
 

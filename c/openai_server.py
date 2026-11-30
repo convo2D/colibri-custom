@@ -1172,6 +1172,46 @@ def render_chat_olmoe(messages, enable_thinking=False, reasoning_effort=None, to
     return "".join(parts)
 
 
+def render_chat_gemma4(messages, enable_thinking=False, reasoning_effort=None, tools=None,
+                       tool_choice=None):
+    """Render Gemma 4 turns using <start_of_turn>/<end_of_turn> markers."""
+    if not isinstance(messages, list) or not messages:
+        raise APIError(400, "`messages` must be a non-empty array.", "messages")
+    if tools or tool_choice not in (None, "none"):
+        raise APIError(400, "Tool use is not wired up for the Gemma 4 engine yet.",
+                       "tools", "unsupported_parameter")
+    parts = []
+    pending_system = []
+    for index, message in enumerate(messages):
+        if not isinstance(message, dict):
+            raise APIError(400, "Each message must be an object.", f"messages.{index}")
+        role = message.get("role")
+        if role not in ("system", "developer", "user", "assistant"):
+            raise APIError(400, f"Unsupported role {role!r}.", f"messages.{index}.role")
+        raw = message.get("content")
+        text = content_text(raw, f"messages.{index}.content") if raw is not None else ""
+        if role in ("system", "developer"):
+            if text:
+                pending_system.append(text)
+        elif role == "user":
+            if pending_system:
+                sys_block = "\n\n".join(pending_system)
+                pending_system.clear()
+                text = f"{sys_block}\n\n{text}" if text else sys_block
+            parts.append(f"<start_of_turn>user\n{text}<end_of_turn>\n")
+        else:
+            if pending_system:
+                sys_block = "\n\n".join(pending_system)
+                pending_system.clear()
+                parts.append(f"<start_of_turn>user\n{sys_block}<end_of_turn>\n")
+            parts.append(f"<start_of_turn>model\n{text}<end_of_turn>\n")
+    if pending_system:
+        sys_block = "\n\n".join(pending_system)
+        parts.append(f"<start_of_turn>user\n{sys_block}<end_of_turn>\n")
+    parts.append("<start_of_turn>model\n")
+    return "".join(parts)
+
+
 def render_chat_qwen(messages, enable_thinking=False, reasoning_effort=None, tools=None,
                      tool_choice=None):
     """Text-only subset of Qwen3.6's chat_template: <|im_start|>role\\n ...
@@ -1896,6 +1936,7 @@ def render_chat_for_arch(messages, enable_thinking=False, reasoning_effort=None,
                 render_chat_qwen if ARCH == "qwen36" else
                 render_chat_qwen38 if ARCH == "qwen38" else
                 render_chat_v4 if ARCH == "deepseek_v4" else
+                render_chat_gemma4 if ARCH == "gemma4" else
                 render_chat_olmoe if ARCH == "olmoe" else render_chat)
     return renderer(messages, enable_thinking, reasoning_effort, tools, tool_choice)
 
@@ -3871,14 +3912,11 @@ class APIHandler(BaseHTTPRequestHandler):
         enable_thinking = body.get("enable_thinking", reasoning_effort not in (None, "none"))
         if not isinstance(enable_thinking, bool):
             raise APIError(400, "`enable_thinking` must be a boolean.", "enable_thinking")
-        if ARCH == "olmoe" and enable_thinking:
-            # OLMoE's template has no thinking mode (render_chat_olmoe: "accepted
-            # but unused"), so the engine never emits <think>/</think>. Left on,
-            # the reasoning splitter files the ENTIRE answer as reasoning_content
-            # and streams an empty `content` -- the drop reported in #984, which
-            # bit streaming (ThinkingStreamSplit stays in thinking mode forever)
-            # while non-streaming happened to survive. Make the template's "unused"
-            # true end-to-end instead of trusting every path to opt out.
+        if ARCH in ("olmoe", "gemma4") and enable_thinking:
+            # OLMoE and Gemma 4 templates have no thinking mode, so the engine
+            # never emits <think>/</think>. Left on, the reasoning splitter files
+            # the ENTIRE answer as reasoning_content and streams an empty
+            # `content` (#984).
             enable_thinking = False
         tools = body.get("tools") or body.get("functions") or None
         tool_choice = body.get("tool_choice")
@@ -3931,8 +3969,8 @@ class APIHandler(BaseHTTPRequestHandler):
                 enable_thinking = True
             elif os.environ.get("COLI_THINK", "0") == "1":
                 enable_thinking = True
-        if ARCH == "olmoe":
-            enable_thinking = False   # #984: OLMoE has no thinking mode (see the OpenAI path)
+        if ARCH in ("olmoe", "gemma4"):
+            enable_thinking = False   # #984: no thinking mode (see the OpenAI path)
         if body.get("max_tokens") is None:
             raise APIError(400, "`max_tokens` is required.", "max_tokens")
         # Reuse the OpenAI path's own validation by handing it an equivalent body.

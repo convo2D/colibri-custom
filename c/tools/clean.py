@@ -24,6 +24,7 @@ FILES = [
     "qwen38", "qwen38.exe",
     "glm53", "glm53.exe",
     "gemma3", "gemma3.exe",
+    "gemma4", "gemma4.exe",
     "glm", "glm.exe",                       # pre-rename name of the colibri engine
     "iobench", "iobench.exe",
     "backend_cuda.o", "backend_loader.o",

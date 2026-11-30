@@ -980,5 +980,85 @@ class PhysicalCpuCountTest(unittest.TestCase):
             self.assertEqual(physical_cpu_count(), 8)
 
 
+class Gemma4ResourcePlanTest(unittest.TestCase):
+    def test_gemma4_dense_and_moe_8gb_ram_budget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            dense_dir = root / "gemma4_dense"
+            dense_dir.mkdir()
+            (dense_dir / "config.json").write_text(json.dumps({
+                "model_type": "gemma4",
+                "text_config": {
+                    "hidden_size": 64,
+                    "num_hidden_layers": 6,
+                    "num_attention_heads": 4,
+                    "num_key_value_heads": 2,
+                    "head_dim": 16,
+                    "global_head_dim": 32,
+                    "intermediate_size": 128,
+                    "sliding_window": 8,
+                    "layer_types": [
+                        "sliding_attention", "sliding_attention", "sliding_attention",
+                        "sliding_attention", "sliding_attention", "full_attention",
+                    ],
+                },
+            }))
+            write_shard(dense_dir / "model.safetensors", [
+                ("model.embed_tokens.weight", 4096),
+                ("model.layers.0.mlp.gate_proj.weight", 2048),
+                ("model.visual.patch_embed.weight", 8192),
+            ])
+            dense_analysis = analyze_model(dense_dir)
+            self.assertEqual(dense_analysis["expert_count"], 0)
+            self.assertEqual(dense_analysis["dense_disk_bytes"], 4096 + 2048)
+            dense_plan = build_plan(
+                dense_dir, ram_gb=0, available_memory=8 * 1024**3, vram_gb=0.0,
+                available_disk=20 * 1024**3, context=2048, physical_cpus=4,
+            )
+            self.assertEqual(dense_plan["model"]["family_id"], "gemma4")
+            self.assertLessEqual(
+                dense_plan["tiers"]["ram"]["budget_bytes"],
+                dense_plan["tiers"]["ram"]["available_bytes"],
+            )
+
+            moe_dir = root / "gemma4_moe"
+            moe_dir.mkdir()
+            (moe_dir / "config.json").write_text(json.dumps({
+                "model_type": "gemma4_text",
+                "hidden_size": 64,
+                "num_hidden_layers": 6,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 16,
+                "intermediate_size": 128,
+                "moe_intermediate_size": 64,
+                "num_experts": 4,
+                "num_experts_per_tok": 2,
+                "sliding_window": 8,
+                "sliding_window_pattern": 6,
+            }))
+            write_shard(moe_dir / "model.safetensors", [
+                ("model.embed_tokens.weight", 4096),
+                ("model.layers.0.mlp.experts.0.gate_proj.weight", 1024),
+                ("model.layers.0.mlp.experts.0.gate_proj.scales", 64),
+                ("model.layers.0.mlp.experts.1.gate_proj.weight", 1024),
+                ("model.layers.0.mlp.experts.1.gate_proj.scales", 64),
+            ])
+            moe_analysis = analyze_model(moe_dir)
+            self.assertEqual(moe_analysis["expert_count"], 2)
+            self.assertEqual(moe_analysis["dense_disk_bytes"], 4096)
+            self.assertEqual(moe_analysis["expert_bytes"], 2 * (1024 + 64))
+            moe_plan = build_plan(
+                moe_dir, ram_gb=0, available_memory=8 * 1024**3, vram_gb=0.0,
+                available_disk=20 * 1024**3, context=2048, physical_cpus=4,
+            )
+            self.assertEqual(moe_plan["model"]["family_id"], "gemma4")
+            self.assertLessEqual(
+                moe_plan["tiers"]["ram"]["budget_bytes"],
+                moe_plan["tiers"]["ram"]["available_bytes"],
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

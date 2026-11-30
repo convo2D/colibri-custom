@@ -1023,6 +1023,8 @@ class FamilyRegistryTest(unittest.TestCase):
                       "<|im_end|>\n<|im_start|>user\nhello {world}<|im_end|>\n"
                       "<|im_start|>assistant\n<think>\n",
             "deepseek_v4": "hello {world}",
+            "gemma3": "<start_of_turn>user\nhello {world}<end_of_turn>\n<start_of_turn>model\n",
+            "gemma4": "<start_of_turn>user\nhello {world}<end_of_turn>\n<start_of_turn>model\n",
         }
         self.assertEqual(
             {family.id: tuning_replay_prompt(family, prompt) for family in FAMILIES},
