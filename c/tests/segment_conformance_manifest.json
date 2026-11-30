@@ -110,6 +110,32 @@
         "path": "tools/make_deepseek_v4_tiny.py"
       },
       "real_adapter_required": true
+    },
+    {
+      "family_id": "gemma3",
+      "state_schema": "fixture/gemma3-kv-ring-v1",
+      "state_components": [
+        "global_kv",
+        "sliding_kv_ring"
+      ],
+      "oracle": {
+        "kind": "generated_tiny",
+        "path": "tools/make_gemma3_tiny.py"
+      },
+      "real_adapter_required": true
+    },
+    {
+      "family_id": "gemma4",
+      "state_schema": "fixture/gemma4-kv-ring-v1",
+      "state_components": [
+        "global_kv",
+        "sliding_kv_ring"
+      ],
+      "oracle": {
+        "kind": "generated_tiny",
+        "path": "tools/make_gemma4_tiny.py"
+      },
+      "real_adapter_required": true
     }
   ]
 }

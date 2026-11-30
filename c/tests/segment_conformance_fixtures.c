@@ -115,6 +115,22 @@ static const ColiSegmentConformanceFixture g_fixtures[] = {
             COLI_SEGMENT_FIXTURE_DEVICE_CACHE,
         5, 10, 4, 64, UINT32_C(0x44535634),
     },
+    {
+        "gemma3", "Gemma 3 1B", "fixture/gemma3-kv-ring-v1",
+        "global KV + sliding KV ring",
+        "tools/make_gemma3_tiny.py",
+        COLI_SEGMENT_FIXTURE_KV |
+            COLI_SEGMENT_FIXTURE_SLIDING_RING,
+        2, 6, 4, 32, UINT32_C(0x474d3331),
+    },
+    {
+        "gemma4", "Gemma 4", "fixture/gemma4-kv-ring-v1",
+        "global KV + sliding KV ring",
+        "tools/make_gemma4_tiny.py",
+        COLI_SEGMENT_FIXTURE_KV |
+            COLI_SEGMENT_FIXTURE_SLIDING_RING,
+        2, 6, 4, 32, UINT32_C(0x474d3430),
+    },
 };
 
 static int fail(char *error, size_t error_size, const char *message) {
@@ -365,6 +381,8 @@ DECLARE_OPEN_WRAPPER(olmoe, 4)
 DECLARE_OPEN_WRAPPER(qwen36, 5)
 DECLARE_OPEN_WRAPPER(qwen38, 6)
 DECLARE_OPEN_WRAPPER(deepseek_v4, 7)
+DECLARE_OPEN_WRAPPER(gemma3, 8)
+DECLARE_OPEN_WRAPPER(gemma4, 9)
 
 #define FIXTURE_ADAPTER(name)                                                  \
     {                                                                          \
@@ -390,6 +408,8 @@ static const ColiSegmentAdapter g_adapters[] = {
     FIXTURE_ADAPTER(qwen36),
     FIXTURE_ADAPTER(qwen38),
     FIXTURE_ADAPTER(deepseek_v4),
+    FIXTURE_ADAPTER(gemma3),
+    FIXTURE_ADAPTER(gemma4),
 };
 
 int coli_segment_conformance_register_fixtures(void) {
