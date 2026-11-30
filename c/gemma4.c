@@ -1283,6 +1283,7 @@ int main(int argc, char **argv) {
     const char *model_dir = NULL;
     const char *prompt_arg = NULL;
     const char *dump_logits_path = NULL;
+    const char *dump_tokens_path = NULL;
     int max_tokens = 256;
     int greedy_set = 0;
     int expert_cap = 16;
@@ -1295,6 +1296,8 @@ int main(int argc, char **argv) {
             greedy_set = 1;
         } else if (strcmp(argv[i], "--dump-logits") == 0 && i + 1 < argc) {
             dump_logits_path = argv[++i];
+        } else if (strcmp(argv[i], "--dump-tokens") == 0 && i + 1 < argc) {
+            dump_tokens_path = argv[++i];
         } else if (coli_parse_int(argv[i], &expert_cap)) {
             /* positional cap argument from gateway / launcher */
         } else if (!model_dir && argv[i][0] != '-') {
@@ -1440,9 +1443,11 @@ int main(int argc, char **argv) {
 
         int pos = n_tokens;
         int gen_count = 0;
+        int *gen_ids = dump_tokens_path ? (int *)xcalloc((size_t)(max_tokens > 0 ? max_tokens : 1), sizeof(int)) : NULL;
         int cur_tok = greedy_set ? argmax_v(logits, m.c.vocab) : pick_tok(logits, m.c.vocab, -1);
         while (gen_count < max_tokens && pos < m.c.max_t) {
             if (is_stop(cur_tok)) break;
+            if (gen_ids) gen_ids[gen_count] = cur_tok;
             char piece[512];
             int plen = tok_decode(&tok, &cur_tok, 1, piece, (int)sizeof(piece));
             if (plen > 0) fwrite(piece, 1, (size_t)plen, stdout);
@@ -1453,6 +1458,26 @@ int main(int argc, char **argv) {
             cur_tok = greedy_set ? argmax_v(logits, m.c.vocab) : pick_tok(logits, m.c.vocab, -1);
         }
         printf("\n");
+        if (dump_tokens_path) {
+            FILE *tf = fopen(dump_tokens_path, "w");
+            if (!tf) {
+                perror(dump_tokens_path);
+                free(gen_ids);
+                free(prompt_tokens);
+                free(logits);
+                tok_free(&tok);
+                free_gemma4_model(&m);
+                return 1;
+            }
+            fputc('[', tf);
+            for (int i = 0; i < gen_count; i++) {
+                if (i > 0) fputs(", ", tf);
+                fprintf(tf, "%d", gen_ids[i]);
+            }
+            fputs("]\n", tf);
+            fclose(tf);
+        }
+        free(gen_ids);
         free(prompt_tokens);
     }
 
