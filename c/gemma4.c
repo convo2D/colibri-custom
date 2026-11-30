@@ -1259,8 +1259,8 @@ static void serve_loop(Model *m, Tok *T, float *logits) {
     int eot_id = tok_id_of(T, "<end_of_turn>");
     int eos_id = tok_id_of(T, "<eos>");
     if (eos_id >= 0) add_stop_id(&m->c, eos_id);
-    stops_arm_tok(&m->c, m->c.n_stop > 0 ? m->c.stop_ids[0] : eos_id, T);
     if (eot_id >= 0) add_stop_id(&m->c, eot_id);
+    stops_arm_tok(&m->c, m->c.n_stop > 0 ? m->c.stop_ids[0] : eos_id, NULL);
     coli_serve_write_ready(stdout, rss_gb());
 
     for (;;) {
@@ -1346,12 +1346,12 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    /* Arm stop tokens for CHAT / CLI */
+    /* Arm stop tokens for CHAT / CLI (only eos_token_id and <end_of_turn>, never <bos>/<pad>/<unk>) */
     int eos_id = tok_id_of(&tok, "<eos>");
     int eot_id = tok_id_of(&tok, "<end_of_turn>");
     if (eos_id >= 0) add_stop_id(&m.c, eos_id);
     if (eot_id >= 0) add_stop_id(&m.c, eot_id);
-    stops_arm_tok(&m.c, m.c.n_stop > 0 ? m.c.stop_ids[0] : eos_id, &tok);
+    stops_arm_tok(&m.c, m.c.n_stop > 0 ? m.c.stop_ids[0] : eos_id, NULL);
 
     if (getenv("COLI_TEMP")) g_temp = (float)atof(getenv("COLI_TEMP"));
     else if (getenv("TEMP") && *getenv("TEMP")) {
@@ -1446,7 +1446,7 @@ int main(int argc, char **argv) {
         int *gen_ids = dump_tokens_path ? (int *)xcalloc((size_t)(max_tokens > 0 ? max_tokens : 1), sizeof(int)) : NULL;
         int cur_tok = greedy_set ? argmax_v(logits, m.c.vocab) : pick_tok(logits, m.c.vocab, -1);
         while (gen_count < max_tokens && pos < m.c.max_t) {
-            if (is_stop(cur_tok)) break;
+            if (!dump_tokens_path && is_stop(cur_tok)) break;
             if (gen_ids) gen_ids[gen_count] = cur_tok;
             char piece[512];
             int plen = tok_decode(&tok, &cur_tok, 1, piece, (int)sizeof(piece));
