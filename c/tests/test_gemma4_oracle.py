@@ -454,6 +454,7 @@ class Gemma4OracleTests(unittest.TestCase):
             return
         with tempfile.TemporaryDirectory(prefix="gemma4_dump_") as tmp:
             dump_path = Path(tmp) / "dump.json"
+            tokens_path = Path(tmp) / "tokens.json"
             res = subprocess.run(
                 [
                     str(ENGINE_BIN),
@@ -465,6 +466,8 @@ class Gemma4OracleTests(unittest.TestCase):
                     str(N_GREEDY),
                     "--dump-logits",
                     str(dump_path),
+                    "--dump-tokens",
+                    str(tokens_path),
                 ],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -481,12 +484,18 @@ class Gemma4OracleTests(unittest.TestCase):
             ref_logits = np.array(ref["step0_logits"], dtype=np.float32)
             cos = cosine_similarity(c_logits, ref_logits)
             self.assertGreater(cos, 0.999, f"Step-0 logits cosine similarity too low: {cos}")
-            if c_ids is not None:
-                self.assertEqual(
-                    c_ids[:N_GREEDY],
-                    ref["greedy_ids"][:N_GREEDY],
-                    "32/32 greedy token-exact parity mismatch",
-                )
+            self.assertTrue(
+                tokens_path.is_file() or c_ids is not None,
+                f"--dump-tokens did not produce {tokens_path}",
+            )
+            if tokens_path.is_file():
+                c_ids = [int(x) for x in json.loads(tokens_path.read_text(encoding="utf-8"))]
+            self.assertIsNotNone(c_ids, "Expected generated token IDs from c/gemma4")
+            self.assertEqual(
+                c_ids,
+                ref["greedy_ids"][:N_GREEDY],
+                "32/32 greedy token-exact parity mismatch",
+            )
 
     def test_int4_gs64_quant_roundtrip(self) -> None:
         rng = np.random.default_rng(12345)
