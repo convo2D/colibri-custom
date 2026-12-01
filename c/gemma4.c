@@ -1527,10 +1527,13 @@ static int serve_one(Model *m, Tok *T, G4ServeReq *q, float *logits) {
 static void serve_loop(Model *m, Tok *T, float *logits) {
     coli_serve_stdio_init();
     int eot_id = tok_id_of(T, "<end_of_turn>");
+    if (eot_id < 0) eot_id = tok_id_of(T, "<turn|>");
     int eos_id = tok_id_of(T, "<eos>");
     if (eos_id >= 0) add_stop_id(&m->c, eos_id);
     if (eot_id >= 0) add_stop_id(&m->c, eot_id);
     stops_arm_tok(&m->c, m->c.n_stop > 0 ? m->c.stop_ids[0] : eos_id, NULL);
+    /* Gemma 4 has no tool-call parser; retain <end_of_turn>/<turn|> in SERVE_BATCH=1 so turns stop cleanly. */
+    if (eot_id >= 0 && !is_stop(eot_id) && g_nstop < 64) g_stop[g_nstop++] = eot_id;
     coli_serve_write_ready(stdout, rss_gb());
 
     for (;;) {

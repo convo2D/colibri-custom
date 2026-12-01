@@ -1301,7 +1301,7 @@ FAMILIES = (
         supports_accelerator=False,
         has_gateway_adapter=True,
         has_cli_adapter=True,
-        tune_prompt_template="<start_of_turn>user\n{prompt}<end_of_turn>\n<start_of_turn>model\n",
+        tune_prompt_template="<|turn>user\n{prompt}<turn|>\n<|turn>model\n<|channel>thought\n<channel|>",
     ),
 )
 

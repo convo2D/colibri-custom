@@ -1174,7 +1174,7 @@ def render_chat_olmoe(messages, enable_thinking=False, reasoning_effort=None, to
 
 def render_chat_gemma4(messages, enable_thinking=False, reasoning_effort=None, tools=None,
                        tool_choice=None):
-    """Render Gemma 4 turns using <start_of_turn>/<end_of_turn> markers."""
+    """Render Gemma 4 turns using <|turn>/<turn|> markers."""
     if not isinstance(messages, list) or not messages:
         raise APIError(400, "`messages` must be a non-empty array.", "messages")
     if tools or tool_choice not in (None, "none"):
@@ -1198,17 +1198,19 @@ def render_chat_gemma4(messages, enable_thinking=False, reasoning_effort=None, t
                 sys_block = "\n\n".join(pending_system)
                 pending_system.clear()
                 text = f"{sys_block}\n\n{text}" if text else sys_block
-            parts.append(f"<start_of_turn>user\n{text}<end_of_turn>\n")
+            parts.append(f"<|turn>user\n{text}<turn|>\n")
         else:
             if pending_system:
                 sys_block = "\n\n".join(pending_system)
                 pending_system.clear()
-                parts.append(f"<start_of_turn>user\n{sys_block}<end_of_turn>\n")
-            parts.append(f"<start_of_turn>model\n{text}<end_of_turn>\n")
+                parts.append(f"<|turn>user\n{sys_block}<turn|>\n")
+            parts.append(f"<|turn>model\n{text}<turn|>\n")
     if pending_system:
         sys_block = "\n\n".join(pending_system)
-        parts.append(f"<start_of_turn>user\n{sys_block}<end_of_turn>\n")
-    parts.append("<start_of_turn>model\n")
+        parts.append(f"<|turn>user\n{sys_block}<turn|>\n")
+    parts.append("<|turn>model\n")
+    if not enable_thinking:
+        parts.append("<|channel>thought\n<channel|>")
     return "".join(parts)
 
 
