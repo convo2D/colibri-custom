@@ -1449,12 +1449,16 @@ static int serve_one(Model *m, Tok *T, G4ServeReq *q, float *logits) {
         free(ids);
         return 0;
     }
-    if (np + q->max_tok > c->max_t) {
+    if (np >= c->max_t) {
         char msg[128];
-        snprintf(msg, sizeof(msg), "context exceeds max_t (%d + %d > %d)", np, q->max_tok, c->max_t);
+        snprintf(msg, sizeof(msg), "prompt exceeds max_t (%d >= %d)", np, c->max_t);
         coli_serve_write_error(stdout, q->id, msg);
         free(ids);
         return 0;
+    }
+    int max_tok = q->max_tok;
+    if (np + max_tok > c->max_t) {
+        max_tok = c->max_t - np;
     }
 
     KVSlot *kv = &m->slots[q->slot];
@@ -1479,7 +1483,7 @@ static int serve_one(Model *m, Tok *T, G4ServeReq *q, float *logits) {
     int gen = 0, limited = 1, cancelled = 0, input_eof = 0;
     char piece[512];
 
-    for (int s = 0; s < q->max_tok && !cancelled; s++) {
+    for (int s = 0; s < max_tok && !cancelled; s++) {
         int nt = pick_tok(logits, c->vocab, -1);
         if (is_stop(nt)) { limited = 0; break; }
         int nb = tok_decode(T, &nt, 1, piece, (int)sizeof(piece) - 1);
@@ -1491,7 +1495,7 @@ static int serve_one(Model *m, Tok *T, G4ServeReq *q, float *logits) {
             if (r < 0) { input_eof = 1; break; }
             if (r > 0) { cancelled = 1; limited = 0; }
         }
-        if (cancelled || s == q->max_tok - 1 || hist_len >= c->max_t) break;
+        if (cancelled || s == max_tok - 1 || hist_len >= c->max_t) break;
 
         gemma4_forward_batch(m, q->slot, &nt, 1, hist_len, logits);
         kv_prefix_record(&kv->prefix, &nt, hist_len, 1);
