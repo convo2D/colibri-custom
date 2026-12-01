@@ -348,6 +348,58 @@ static void load_weight(shards *S, const char *name, Weight *W, int rows, int co
     }
 }
 
+static void quantize_weight_i4_gs64(Weight *W) {
+    if (!W || W->type == W_I4_GS64 || W->cols < 64) return;
+    int O = W->rows, I = W->cols;
+    int rb = (I + 1) / 2;
+    int ng = (I + 63) / 64;
+    uint8_t *q4 = (uint8_t *)xcalloc((size_t)O * rb, 1);
+    float *scl = falloc((int64_t)O * ng);
+
+    #pragma omp parallel for schedule(static)
+    for (int o = 0; o < O; o++) {
+        uint8_t *dst = q4 + (int64_t)o * rb;
+        float *sdst = scl + (int64_t)o * ng;
+        for (int g = 0; g < ng; g++) {
+            int base = g * 64;
+            int glen = (base + 64 <= I) ? 64 : (I - base);
+            float vals[64];
+            float max_abs = 0.0f;
+            for (int j = 0; j < glen; j++) {
+                int idx = base + j;
+                int64_t off = (int64_t)o * I + idx;
+                float v = 0.0f;
+                if (W->type == W_BF16) v = bf16_to_f32(((const uint16_t *)W->data)[off]);
+                else if (W->type == W_F16) v = f16_to_f32(((const uint16_t *)W->data)[off]);
+                else v = ((const float *)W->data)[off];
+                vals[j] = v;
+                float av = fabsf(v);
+                if (av > max_abs) max_abs = av;
+            }
+            float sc = max_abs > 0.0f ? (max_abs / 7.0f) : 1e-8f;
+            float inv = 1.0f / sc;
+            sdst[g] = sc;
+            for (int j = 0; j < glen; j++) {
+                int idx = base + j;
+                int q = (int)roundf(vals[j] * inv) + 8;
+                if (q < 0) q = 0;
+                if (q > 15) q = 15;
+                if (idx & 1) dst[idx >> 1] |= (uint8_t)(q << 4);
+                else         dst[idx >> 1] |= (uint8_t)(q & 0xF);
+            }
+        }
+    }
+    free(W->data);
+    W->type = W_I4_GS64;
+    W->data = q4;
+    W->scales = scl;
+}
+
+static void load_weight_q(shards *S, const char *name, Weight *W, int rows, int cols, int quant_bits) {
+    load_weight(S, name, W, rows, cols);
+    if (quant_bits == 4) quantize_weight_i4_gs64(W);
+}
+
 static void free_weight(Weight *W) {
     free(W->data);
     free(W->scales);
@@ -792,6 +844,21 @@ static void load_gemma4_model(Model *m, const char *model_dir, int n_slots, int 
 
     st_init(&m->S, model_dir);
 
+    int quant_bits = 0;
+    const char *qb_env = getenv("GEMMA4_BITS");
+    if (qb_env && *qb_env) {
+        quant_bits = atoi(qb_env);
+    } else {
+        int64_t dense_bytes = 0;
+        for (int i = 0; i < m->S.n; i++) {
+            const char *nm = m->S.t[i].name;
+            if (nm && !strstr(nm, ".experts.") && !strstr(nm, "embed_tokens")) {
+                dense_bytes += m->S.t[i].nbytes;
+            }
+        }
+        if (dense_bytes > 512LL * 1024 * 1024) quant_bits = 4;
+    }
+
     c->gemma4_exact = is_gemma4_type &&
         (st_has(&m->S, "model.layers.0.layer_scalar") ||
          st_has(&m->S, "model.layers.0.router.scale") ||
@@ -852,15 +919,15 @@ static void load_gemma4_model(Model *m, const char *model_dir, int n_slots, int 
         #undef LOAD_LN
 
         snprintf(key, sizeof(key), "model.layers.%d.self_attn.q_proj.weight", l);
-        load_weight(&m->S, key, &L->q_proj, q_dim, c->hidden);
+        load_weight_q(&m->S, key, &L->q_proj, q_dim, c->hidden, quant_bits);
         snprintf(key, sizeof(key), "model.layers.%d.self_attn.k_proj.weight", l);
-        load_weight(&m->S, key, &L->k_proj, kv_dim, c->hidden);
+        load_weight_q(&m->S, key, &L->k_proj, kv_dim, c->hidden, quant_bits);
         if (L->has_v_proj) {
             snprintf(key, sizeof(key), "model.layers.%d.self_attn.v_proj.weight", l);
-            load_weight(&m->S, key, &L->v_proj, kv_dim, c->hidden);
+            load_weight_q(&m->S, key, &L->v_proj, kv_dim, c->hidden, quant_bits);
         }
         snprintf(key, sizeof(key), "model.layers.%d.self_attn.o_proj.weight", l);
-        load_weight(&m->S, key, &L->o_proj, c->hidden, q_dim);
+        load_weight_q(&m->S, key, &L->o_proj, c->hidden, q_dim, quant_bits);
 
         if (c->n_experts > 0) {
             snprintf(key, sizeof(key), "model.layers.%d.router.proj.weight", l);
@@ -888,11 +955,11 @@ static void load_gemma4_model(Model *m, const char *model_dir, int n_slots, int 
             snprintf(key, sizeof(key), "model.layers.%d.mlp.gate_proj.weight", l);
             if (c->inter > 0 && (c->n_experts == 0 || st_has(&m->S, key))) {
                 L->has_dense_mlp = 1;
-                load_weight(&m->S, key, &L->gate_proj, c->inter, c->hidden);
+                load_weight_q(&m->S, key, &L->gate_proj, c->inter, c->hidden, quant_bits);
                 snprintf(key, sizeof(key), "model.layers.%d.mlp.up_proj.weight", l);
-                load_weight(&m->S, key, &L->up_proj, c->inter, c->hidden);
+                load_weight_q(&m->S, key, &L->up_proj, c->inter, c->hidden, quant_bits);
                 snprintf(key, sizeof(key), "model.layers.%d.mlp.down_proj.weight", l);
-                load_weight(&m->S, key, &L->down_proj, c->hidden, c->inter);
+                load_weight_q(&m->S, key, &L->down_proj, c->hidden, c->inter, quant_bits);
             }
         }
     }
@@ -1545,9 +1612,10 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    /* Arm stop tokens for CHAT / CLI (only eos_token_id and <end_of_turn>, never <bos>/<pad>/<unk>) */
+    /* Arm stop tokens for CHAT / CLI (only eos_token_id and <end_of_turn>/<turn|>, never <bos>/<pad>/<unk>) */
     int eos_id = tok_id_of(&tok, "<eos>");
     int eot_id = tok_id_of(&tok, "<end_of_turn>");
+    if (eot_id < 0) eot_id = tok_id_of(&tok, "<turn|>");
     if (eos_id >= 0) add_stop_id(&m.c, eos_id);
     if (eot_id >= 0) add_stop_id(&m.c, eot_id);
     stops_arm_tok(&m.c, m.c.n_stop > 0 ? m.c.stop_ids[0] : eos_id, NULL);
@@ -1580,8 +1648,11 @@ int main(int argc, char **argv) {
             }
 
             char formatted[8192];
+            int use_g4_turn = (tok_id_of(&tok, "<|turn>") >= 0);
             snprintf(formatted, sizeof(formatted),
-                     "<start_of_turn>user\n%s<end_of_turn>\n<start_of_turn>model\n", line);
+                     use_g4_turn ? "<|turn>user\n%s<turn|>\n<|turn>model\n"
+                                 : "<start_of_turn>user\n%s<end_of_turn>\n<start_of_turn>model\n",
+                     line);
 
             int prompt_tokens[4096];
             int n_tokens = tok_encode(&tok, formatted, (int)strlen(formatted), prompt_tokens, 4096);
@@ -1614,6 +1685,10 @@ int main(int argc, char **argv) {
         if (n_tokens == 0 && strcmp(prompt_arg, "<bos>") == 0) {
             prompt_tokens[0] = m.c.bos_id;
             n_tokens = 1;
+        } else if (m.c.bos_id >= 0 && n_tokens > 0 && prompt_tokens[0] != m.c.bos_id && n_tokens + 1 < cap) {
+            memmove(prompt_tokens + 1, prompt_tokens, (size_t)n_tokens * sizeof(int));
+            prompt_tokens[0] = m.c.bos_id;
+            n_tokens++;
         }
         if (n_tokens <= 0) {
             fprintf(stderr, "Empty prompt tokens\n");
@@ -1624,7 +1699,9 @@ int main(int argc, char **argv) {
             return 1;
         }
 
+        double t_pre0 = now_s();
         gemma4_forward_batch(&m, 0, prompt_tokens, n_tokens, 0, logits);
+        double t_prefill = now_s() - t_pre0;
 
         if (dump_logits_path) {
             FILE *df = fopen(dump_logits_path, "wb");
@@ -1643,6 +1720,7 @@ int main(int argc, char **argv) {
         int pos = n_tokens;
         int gen_count = 0;
         int *gen_ids = dump_tokens_path ? (int *)xcalloc((size_t)(max_tokens > 0 ? max_tokens : 1), sizeof(int)) : NULL;
+        double t_dec0 = now_s();
         int cur_tok = greedy_set ? argmax_v(logits, m.c.vocab) : pick_tok(logits, m.c.vocab, -1);
         while (gen_count < max_tokens && pos < m.c.max_t) {
             if (!dump_tokens_path && is_stop(cur_tok)) break;
@@ -1656,7 +1734,13 @@ int main(int argc, char **argv) {
             gemma4_forward_batch(&m, 0, &cur_tok, 1, pos++, logits);
             cur_tok = greedy_set ? argmax_v(logits, m.c.vocab) : pick_tok(logits, m.c.vocab, -1);
         }
+        double t_decode = now_s() - t_dec0;
         printf("\n");
+        if (greedy_set) {
+            fprintf(stderr, "[perf] prefill %d tok in %.2fs | decode %d tok in %.2fs (%.2f tok/s) | RSS %.2f GB\n",
+                    n_tokens, t_prefill, gen_count, t_decode,
+                    t_decode > 0.0 ? (double)gen_count / t_decode : 0.0, rss_gb());
+        }
         if (dump_tokens_path) {
             FILE *tf = fopen(dump_tokens_path, "w");
             if (!tf) {

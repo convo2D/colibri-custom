@@ -61,6 +61,9 @@ typedef struct {
     int rankbpe;         /* 1 = no merges list (tiktoken-derived vocab): merge the adjacent
                           * pair whose CONCATENATION has the lowest vocab id — exactly
                           * tiktoken's byte_pair_encode, no recovered merges to diverge */
+    int spm_bpe;         /* 1 = SentencePiece-style BPE (Replace ' ' -> '▁' + UTF-8 char BPE) */
+    int byte_fallback;   /* 1 = unknown UTF-8 codepoints fall back to <0xXX> byte tokens */
+    int unk_id;          /* vocab id of unk_token, or -1 */
 } Tok;
 
 /* ---------- UTF-8 ---------- */
@@ -225,6 +228,17 @@ static void tok_load(Tok *T, const char *path){
             if(rx&&rx->t==J_STR&&strstr(rx->str,"\\p{Lu}")) T->o200k=1;
             if(rx&&rx->t==J_STR&&strstr(rx->str,"\\p{Han}")) T->kimi=1;
         }
+    }
+    jval *bf=json_get(model,"byte_fallback");
+    if(bf && bf->t==J_BOOL && bf->boolean) T->byte_fallback=1;
+    jval *unk_v=json_get(model,"unk_token");
+    T->unk_id = (unk_v && unk_v->t==J_STR && unk_v->str) ? hm_get(&T->vocab, unk_v->str, (int)strlen(unk_v->str)) : -1;
+    jval *norm=json_get(root,"normalizer");
+    if(T->byte_fallback){
+        T->spm_bpe=1;
+    } else if(norm){
+        jval *nc=json_get(norm,"content");
+        if(nc && nc->t==J_STR && nc->str && !strcmp(nc->str,"\xe2\x96\x81")) T->spm_bpe=1;
     }
     T->json_root=root;
 }
@@ -532,6 +546,65 @@ static void pretok_chunk_kimi(Tok *T, const unsigned char *p, int a, int b, int 
     free(cp); free(off);
 }
 
+/* ---------- SentencePiece-style BPE (' ' -> '▁', UTF-8 chars + <0xXX> fallback) ---------- */
+static void bpe_piece_spm(Tok *T, const unsigned char *p, int a, int b, int *out, int *no, int max){
+    int nb=b-a; if(nb<=0) return;
+    char *s=malloc((size_t)3*nb+1); int sl=0;
+    for(int i=a;i<b;i++){
+        if(p[i]==' '){ s[sl++]=(char)0xe2; s[sl++]=(char)0x96; s[sl++]=(char)0x81; }
+        else { s[sl++]=(char)p[i]; }
+    }
+    s[sl]=0;
+
+    char *sym=malloc((size_t)6*sl+1); int symlen=0;
+    int *soff=malloc((size_t)(sl+1)*sizeof(int));
+    int *slen=malloc((size_t)(sl+1)*sizeof(int));
+    int ns=0;
+    for(int i=0;i<sl;){
+        uint32_t cp; int k=u8_next((const unsigned char*)s,sl,i,&cp);
+        if(hm_get(&T->vocab,s+i,k)>=0 || !T->byte_fallback){
+            soff[ns]=symlen; slen[ns]=k; ns++;
+            memcpy(sym+symlen,s+i,k); symlen+=k;
+        } else {
+            for(int j=0;j<k;j++){
+                static const char hex[]="0123456789ABCDEF";
+                unsigned char by=(unsigned char)s[i+j];
+                soff[ns]=symlen; slen[ns]=6; ns++;
+                sym[symlen++]='<'; sym[symlen++]='0'; sym[symlen++]='x';
+                sym[symlen++]=hex[by>>4]; sym[symlen++]=hex[by&0xF]; sym[symlen++]='>';
+            }
+        }
+        i+=k;
+    }
+    sym[symlen]=0;
+
+    char *kbuf=malloc((size_t)2*symlen+2);
+    for(;;){
+        int best=INT_MAX, bp=-1;
+        for(int i=0;i+1<ns;i++){
+            int ll=slen[i], rl=slen[i+1];
+            int rk;
+            if(T->rankbpe){
+                rk=hm_get(&T->vocab,sym+soff[i],ll+rl);
+            } else {
+                memcpy(kbuf,sym+soff[i],ll); kbuf[ll]=0; memcpy(kbuf+ll+1,sym+soff[i+1],rl);
+                rk=hm_get(&T->merges,kbuf,ll+1+rl);
+            }
+            if(rk>=0 && rk<best){ best=rk; bp=i; }
+        }
+        if(bp<0) break;
+        slen[bp]=soff[bp+1]+slen[bp+1]-soff[bp];
+        for(int j=bp+1;j<ns-1;j++){ soff[j]=soff[j+1]; slen[j]=slen[j+1]; }
+        ns--;
+    }
+    for(int i=0;i<ns;i++){
+        int id=hm_get(&T->vocab,sym+soff[i],slen[i]);
+        if(id<0) id=T->unk_id;
+        if(id>=0 && *no<max) out[(*no)++]=id;
+    }
+    free(s); free(sym); free(soff); free(slen); free(kbuf);
+}
+
 /* ---------- encode: testo -> id (split sugli added token, poi pretok+BPE) ---------- */
 static int tok_encode(Tok *T, const char *text, int len, int *out, int max){
     const unsigned char *p=(const unsigned char*)text; int no=0; int i=0;
@@ -546,9 +619,10 @@ static int tok_encode(Tok *T, const char *text, int len, int *out, int max){
         }
         int chunk_end = (hitpos<0) ? len : hitpos;
         if(chunk_end>i){
-            if(T->kimi)       pretok_chunk_kimi(T,p,i,chunk_end,out,&no,max);
-            else if(T->o200k) pretok_chunk_o200k(T,p,i,chunk_end,out,&no,max);
-            else              pretok_chunk(T,p,i,chunk_end,out,&no,max);
+            if(T->spm_bpe)       bpe_piece_spm(T,p,i,chunk_end,out,&no,max);
+            else if(T->kimi)     pretok_chunk_kimi(T,p,i,chunk_end,out,&no,max);
+            else if(T->o200k)    pretok_chunk_o200k(T,p,i,chunk_end,out,&no,max);
+            else                 pretok_chunk(T,p,i,chunk_end,out,&no,max);
         }
         if(hitpos<0) break;
         if(no<max) out[no++]=hitid;
@@ -563,6 +637,13 @@ static int tok_id_of(Tok *T, const char *content){
     return -1;
 }
 
+static int tk_hex_val(char c){
+    if(c>='0'&&c<='9') return c-'0';
+    if(c>='A'&&c<='F') return c-'A'+10;
+    if(c>='a'&&c<='f') return c-'a'+10;
+    return -1;
+}
+
 /* ---------- decode: id -> testo (byte-level inverso; added token letterali) ---------- */
 static int tok_decode(Tok *T, const int *ids, int n, char *out, int max){
     int o=0;
@@ -571,6 +652,22 @@ static int tok_decode(Tok *T, const int *ids, int n, char *out, int max){
         const char *s=T->id2str[id];
         if(T->id_added[id]){ int l=(int)strlen(s); for(int j=0;j<l && o<max;j++) out[o++]=s[j]; continue; }
         int sl=(int)strlen(s);
+        if(T->spm_bpe){
+            if(sl==6 && s[0]=='<' && s[1]=='0' && s[2]=='x' && s[5]=='>'){
+                int hi=tk_hex_val(s[3]), lo=tk_hex_val(s[4]);
+                if(hi>=0 && lo>=0){ if(o<max) out[o++]=(char)((hi<<4)|lo); continue; }
+            }
+            for(int j=0;j<sl;){
+                if(j+3<=sl && (unsigned char)s[j]==0xe2 && (unsigned char)s[j+1]==0x96 && (unsigned char)s[j+2]==0x81){
+                    if(o<max) out[o++]=' ';
+                    j+=3;
+                } else {
+                    if(o<max) out[o++]=s[j];
+                    j++;
+                }
+            }
+            continue;
+        }
         for(int j=0;j<sl;){ uint32_t c; int k=u8_next((const unsigned char*)s,sl,j,&c); j+=k;
             if(c<1024 && T->cp2byte[c]>=0 && o<max) out[o++]=(char)(unsigned char)T->cp2byte[c]; }
     }
