@@ -967,7 +967,6 @@ static void load_gemma4_model(Model *m, const char *model_dir, int n_slots, int 
     if (c->n_experts > 0) {
         int total_cap = expert_cap * c->n_layers;
         if (total_cap < 8) total_cap = 8;
-        if (c->n_experts >= 64 && total_cap > 240) total_cap = 240;
         m->expert_store = gemma4_expert_store_open(&m->S, c->n_layers, c->n_experts,
                                                    c->hidden, c->moe_inter,
                                                    total_cap, expert_drop);
