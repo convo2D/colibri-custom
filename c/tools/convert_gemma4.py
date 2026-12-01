@@ -19,13 +19,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import mmap
 import os
 import re
 import shutil
 import struct
 import sys
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, Union
 
 import numpy as np
 
@@ -45,8 +46,33 @@ DENSE_PROJ_RE = re.compile(
 EXPERT_PROJ_RE = re.compile(
     r"^model\.layers\.\d+\.mlp\.experts\.\d+\.(gate|up|down)_proj\.weight$"
 )
-FUSED_GATE_UP_RE = re.compile(r"^model\.layers\.(\d+)\.mlp\.experts\.gate_up_proj$")
-FUSED_DOWN_RE = re.compile(r"^model\.layers\.(\d+)\.mlp\.experts\.down_proj$")
+FUSED_GATE_UP_RE = re.compile(r"^model\.layers\.(\d+)\.(?:mlp\.)?experts\.gate_up_proj$")
+FUSED_DOWN_RE = re.compile(r"^model\.layers\.(\d+)\.(?:mlp\.)?experts\.down_proj$")
+
+NON_TEXT_PREFIXES = (
+    "model.vision_tower.",
+    "model.embed_vision.",
+    "model.audio_tower.",
+    "model.embed_audio.",
+    "model.multi_modal_projector.",
+    "model.visual.",
+    "model.audio.",
+    "vision_tower.",
+    "audio_tower.",
+    "multi_modal_projector.",
+)
+
+DTYPE_ITEMSIZE = {
+    "BF16": 2,
+    "F16": 2,
+    "F32": 4,
+    "U8": 1,
+    "I8": 1,
+    "I32": 4,
+    "I64": 8,
+}
+
+STREAM_CHUNK_BYTES = 16 * 1024 * 1024
 
 DTYPE_NUMPY = {
     "F32": np.float32,
@@ -80,11 +106,13 @@ def f32_to_f32_bytes(arr: np.ndarray) -> bytes:
 
 
 class SafetensorsReader:
-    """Minimal streaming safetensors reader using numpy + stdlib only."""
+    """Minimal streaming safetensors reader backed by read-only mmap."""
 
     def __init__(self, path: Path):
         self.path = path
         self._fp = open(path, "rb")
+        self._mm: Optional[mmap.mmap] = None
+        self._mv: Optional[memoryview] = None
         hdr_len_bytes = self._fp.read(8)
         if len(hdr_len_bytes) != 8:
             raise ValueError(f"Invalid safetensors file (too short): {path}")
@@ -99,8 +127,23 @@ class SafetensorsReader:
         self.tensors: Dict[str, dict] = {
             k: v for k, v in self.header.items() if k != "__metadata__"
         }
+        self._file_size = os.fstat(self._fp.fileno()).st_size
+        if self._file_size > 0:
+            self._mm = mmap.mmap(self._fp.fileno(), 0, access=mmap.ACCESS_READ)
+            if hasattr(self._mm, "madvise") and hasattr(mmap, "MADV_SEQUENTIAL"):
+                try:
+                    self._mm.madvise(mmap.MADV_SEQUENTIAL)
+                except OSError:
+                    pass
+            self._mv = memoryview(self._mm)
 
     def close(self) -> None:
+        if self._mv is not None:
+            self._mv.release()
+            self._mv = None
+        if self._mm is not None:
+            self._mm.close()
+            self._mm = None
         if self._fp is not None:
             self._fp.close()
             self._fp = None
@@ -118,23 +161,65 @@ class SafetensorsReader:
         info = self.tensors[name]
         return info["dtype"], tuple(info["shape"]), tuple(info["data_offsets"])
 
-    def read_raw(self, name: str) -> Tuple[str, Tuple[int, ...], bytes]:
+    def read_view(self, name: str) -> Tuple[str, Tuple[int, ...], memoryview]:
         dtype, shape, (start, end) = self.meta(name)
-        self._fp.seek(self.data_base + start)
-        raw = self._fp.read(end - start)
-        if len(raw) != end - start:
+        abs_start = self.data_base + start
+        abs_end = self.data_base + end
+        if abs_end > self._file_size or abs_start > abs_end:
             raise ValueError(f"Truncated tensor {name} in {self.path}")
-        return dtype, shape, raw
+        if self._mv is None:
+            return dtype, shape, memoryview(b"")
+        return dtype, shape, self._mv[abs_start:abs_end]
+
+    def release_tensor(self, name: str) -> None:
+        """Advise kernel to drop resident pages for a processed tensor."""
+        if self._mm is None or not hasattr(self._mm, "madvise") or not hasattr(mmap, "MADV_DONTNEED"):
+            return
+        _, _, (start, end) = self.meta(name)
+        ps = mmap.PAGESIZE
+        p_start = ((self.data_base + start + ps - 1) // ps) * ps
+        p_end = ((self.data_base + end) // ps) * ps
+        if p_end > p_start:
+            try:
+                self._mm.madvise(mmap.MADV_DONTNEED, p_start, p_end - p_start)
+            except OSError:
+                pass
+
+    def read_raw(self, name: str) -> Tuple[str, Tuple[int, ...], bytes]:
+        dtype, shape, mv = self.read_view(name)
+        try:
+            return dtype, shape, bytes(mv)
+        finally:
+            mv.release()
 
     def read_f32(self, name: str) -> np.ndarray:
-        dtype, shape, raw = self.read_raw(name)
-        if dtype == "BF16":
-            return bf16_bytes_to_f32(raw, shape)
-        if dtype == "F16":
-            return np.frombuffer(raw, dtype=np.float16).reshape(shape).astype(np.float32)
-        if dtype == "F32":
-            return np.frombuffer(raw, dtype=np.float32).reshape(shape).copy()
-        raise ValueError(f"Cannot convert dtype {dtype} of {name} to float32")
+        dtype, shape, mv = self.read_view(name)
+        try:
+            return buffer_to_f32(mv, dtype, shape, name)
+        finally:
+            mv.release()
+
+
+def buffer_to_f32(
+    raw: Union[bytes, memoryview], dtype: str, shape: Tuple[int, ...], name: str = ""
+) -> np.ndarray:
+    if dtype == "BF16":
+        return bf16_bytes_to_f32(raw, shape)
+    if dtype == "F16":
+        return np.frombuffer(raw, dtype=np.float16).reshape(shape).astype(np.float32)
+    if dtype == "F32":
+        return np.frombuffer(raw, dtype=np.float32).reshape(shape).copy()
+    raise ValueError(f"Cannot convert dtype {dtype} of {name} to float32")
+
+
+def f32_to_dtype_bytes(arr: np.ndarray, target_fp: str) -> bytes:
+    if target_fp == "BF16":
+        return f32_to_bf16_bytes(arr)
+    if target_fp == "F16":
+        return f32_to_f16_bytes(arr)
+    if target_fp == "F32":
+        return f32_to_f32_bytes(arr)
+    raise ValueError(f"Unsupported target_fp: {target_fp}")
 
 
 def write_safetensors(
@@ -219,18 +304,14 @@ def quant_int4_grouped(
 
 def normalize_tensor_name(name: str) -> Optional[str]:
     """Normalize HF Gemma 4 tensor names to text-only `model.*` layout."""
+    if name.startswith(NON_TEXT_PREFIXES):
+        return None
     if name.startswith("model.language_model."):
         name = "model." + name[len("model.language_model.") :]
     elif name.startswith("language_model."):
         name = name[len("language_model.") :]
-    if (
-        name.startswith("vision_tower.")
-        or name.startswith("model.vision_tower.")
-        or name.startswith("multi_modal_projector.")
-        or name.startswith("model.multi_modal_projector.")
-    ):
+    if name.startswith(NON_TEXT_PREFIXES):
         return None
-    name = name.replace(".mlp.router.proj.weight", ".mlp.gate.weight")
     return name
 
 
@@ -307,6 +388,140 @@ def convert_tensor_entry(
     return {name: (target_fp, shape, out_raw)}
 
 
+class _ShardWriter:
+    """Stream converted tensors to disk so peak RAM stays independent of shard size."""
+
+    def __init__(self, out_dir: Path, max_shard_bytes: int, metadata: Dict[str, str]):
+        self.out_dir = out_dir
+        self.max_shard_bytes = max_shard_bytes
+        self.metadata = {str(k): str(v) for k, v in metadata.items()}
+        self.written_shards: List[Path] = []
+        self.weight_map: Dict[str, str] = {}
+        self._data_tmp = out_dir / ".shard_data.tmp"
+        self._data_fp = open(self._data_tmp, "wb")
+        self._pending_meta: Dict[str, Tuple[str, Tuple[int, ...], int, int]] = {}
+        self._pending_bytes = 0
+
+    def _write_chunked(self, buf: Union[bytes, bytearray, memoryview]) -> None:
+        mv = memoryview(buf)
+        try:
+            n = len(mv)
+            for off in range(0, n, STREAM_CHUNK_BYTES):
+                self._data_fp.write(mv[off : off + STREAM_CHUNK_BYTES])
+        finally:
+            mv.release()
+
+    def add_bytes(
+        self,
+        name: str,
+        dtype: str,
+        shape: Tuple[int, ...],
+        data: Union[bytes, bytearray, memoryview],
+    ) -> None:
+        nbytes = len(data)
+        start = self._pending_bytes
+        self._write_chunked(data)
+        self._pending_bytes += nbytes
+        self._pending_meta[name] = (dtype, shape, start, self._pending_bytes)
+
+    def add_converted_view(
+        self,
+        name: str,
+        dtype: str,
+        shape: Tuple[int, ...],
+        mv: memoryview,
+        target_fp: str,
+    ) -> None:
+        """Stream a non-quantized tensor view to the shard data file in bounded chunks."""
+        if target_fp == "keep" or dtype == target_fp or dtype not in ("BF16", "F16", "F32"):
+            self.add_bytes(name, dtype, shape, mv)
+            return
+
+        elem_bytes = DTYPE_ITEMSIZE[dtype]
+        chunk_elems = max(1, STREAM_CHUNK_BYTES // 4)
+        chunk_bytes = chunk_elems * elem_bytes
+        total_bytes = len(mv)
+        start = self._pending_bytes
+        for off in range(0, total_bytes, chunk_bytes):
+            sub_mv = mv[off : off + chunk_bytes]
+            try:
+                n_elems = len(sub_mv) // elem_bytes
+                arr = buffer_to_f32(sub_mv, dtype, (n_elems,), name)
+                out_chunk = f32_to_dtype_bytes(arr, target_fp)
+                self._data_fp.write(out_chunk)
+                self._pending_bytes += len(out_chunk)
+            finally:
+                sub_mv.release()
+        self._pending_meta[name] = (target_fp, shape, start, self._pending_bytes)
+
+    def maybe_flush(self) -> None:
+        if self._pending_bytes >= self.max_shard_bytes:
+            self.flush()
+
+    def flush(self) -> None:
+        if not self._pending_meta:
+            return
+        self._data_fp.close()
+        idx = len(self.written_shards) + 1
+        shard_path = self.out_dir / f"shard-{idx:05d}.safetensors"
+        tmp_shard = shard_path.with_suffix(".safetensors.tmp")
+
+        header: dict = {"__metadata__": dict(self.metadata)}
+        for name in sorted(self._pending_meta.keys()):
+            dtype, shape, start, end = self._pending_meta[name]
+            header[name] = {
+                "dtype": dtype,
+                "shape": list(shape),
+                "data_offsets": [start, end],
+            }
+        hdr_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+        pad = (-len(hdr_bytes)) % 8
+        if pad:
+            hdr_bytes += b" " * pad
+
+        with open(tmp_shard, "wb") as out_fp:
+            out_fp.write(struct.pack("<Q", len(hdr_bytes)))
+            out_fp.write(hdr_bytes)
+            with open(self._data_tmp, "rb") as in_fp:
+                while True:
+                    chunk = in_fp.read(STREAM_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    out_fp.write(chunk)
+        os.replace(tmp_shard, shard_path)
+        self.written_shards.append(shard_path)
+        for name in self._pending_meta:
+            self.weight_map[name] = shard_path.name
+
+        self._pending_meta = {}
+        self._pending_bytes = 0
+        self._data_fp = open(self._data_tmp, "wb")
+
+    def close(self) -> None:
+        try:
+            self.flush()
+        finally:
+            if not self._data_fp.closed:
+                self._data_fp.close()
+            if self._data_tmp.exists():
+                self._data_tmp.unlink()
+
+
+def _slice_3d_view(
+    mv: memoryview,
+    dtype: str,
+    shape: Tuple[int, int, int],
+    expert_idx: int,
+    row_start: int,
+    row_end: int,
+) -> memoryview:
+    _, rows, cols = shape
+    elem_bytes = DTYPE_ITEMSIZE[dtype]
+    expert_stride = rows * cols * elem_bytes
+    base = expert_idx * expert_stride
+    return mv[base + row_start * cols * elem_bytes : base + row_end * cols * elem_bytes]
+
+
 def convert_checkpoint(
     src_dir: Path,
     out_dir: Path,
@@ -348,104 +563,107 @@ def convert_checkpoint(
     target_fp = target_fp_map[fp_dtype]
 
     in_shards = iter_input_shards(src_dir)
-    pending: Dict[str, Tuple[str, Tuple[int, ...], bytes]] = {}
-    pending_bytes = 0
-    written_shards: List[Path] = []
-    weight_map: Dict[str, str] = {}
+    writer = _ShardWriter(
+        out_dir,
+        max_shard_bytes=max_shard_bytes,
+        metadata={"format": "pt", "colibri.arch": "gemma4", "colibri.quant": quant},
+    )
     total_tensors = 0
     quantized_tensors = 0
 
-    def flush_shard() -> None:
-        nonlocal pending, pending_bytes
-        if not pending:
-            return
-        idx = len(written_shards) + 1
-        shard_path = out_dir / f"shard-{idx:05d}.safetensors"
-        write_safetensors(
-            shard_path,
-            pending,
-            metadata={"format": "pt", "colibri.arch": "gemma4", "colibri.quant": quant},
-        )
-        written_shards.append(shard_path)
-        for k in pending:
-            weight_map[k] = shard_path.name
-        pending = {}
-        pending_bytes = 0
+    def emit_expert_slice(
+        t_name: str,
+        t_dtype: str,
+        t_shape: Tuple[int, int],
+        sub_mv: memoryview,
+    ) -> None:
+        nonlocal total_tensors, quantized_tensors
+        total_tensors += 1
+        if quant == "int4-gs64":
+            arr = buffer_to_f32(sub_mv, t_dtype, t_shape, t_name)
+            q4, scales = quant_int4_grouped(arr, gs=group_size)
+            writer.add_bytes(t_name, "U8", tuple(q4.shape), q4.tobytes())
+            writer.add_bytes(f"{t_name}.scales", "F32", tuple(scales.shape), scales.tobytes())
+            quantized_tensors += 1
+        else:
+            writer.add_converted_view(t_name, t_dtype, t_shape, sub_mv, target_fp)
+        writer.maybe_flush()
 
-    for shard_path in in_shards:
-        with SafetensorsReader(shard_path) as reader:
-            for raw_name in reader.keys():
-                norm_name = normalize_tensor_name(raw_name)
-                if norm_name is None:
-                    continue
-                dtype, shape, raw = reader.read_raw(raw_name)
+    try:
+        for shard_path in in_shards:
+            with SafetensorsReader(shard_path) as reader:
+                for raw_name in reader.keys():
+                    norm_name = normalize_tensor_name(raw_name)
+                    if norm_name is None:
+                        continue
+                    dtype, shape, mv = reader.read_view(raw_name)
 
-                # Split fused MoE expert tensors if present
-                m_gu = FUSED_GATE_UP_RE.match(norm_name)
-                m_dn = FUSED_DOWN_RE.match(norm_name)
-                expanded: List[Tuple[str, str, Tuple[int, ...], bytes]] = []
-                if m_gu and len(shape) == 3:
-                    layer_idx = m_gu.group(1)
-                    arr = reader.read_f32(raw_name)
-                    num_e, two_inter, hidden = arr.shape
-                    inter = two_inter // 2
-                    for e in range(num_e):
-                        g_arr = arr[e, :inter, :]
-                        u_arr = arr[e, inter:, :]
-                        expanded.append(
-                            (
+                    # Split fused MoE expert tensors one expert at a time for < 2 GB RSS
+                    m_gu = FUSED_GATE_UP_RE.match(norm_name)
+                    m_dn = FUSED_DOWN_RE.match(norm_name)
+                    if m_gu and len(shape) == 3:
+                        layer_idx = m_gu.group(1)
+                        num_e, two_inter, hidden = shape
+                        inter = two_inter // 2
+                        for e in range(num_e):
+                            g_mv = _slice_3d_view(mv, dtype, (num_e, two_inter, hidden), e, 0, inter)
+                            emit_expert_slice(
                                 f"model.layers.{layer_idx}.mlp.experts.{e}.gate_proj.weight",
-                                "F32",
+                                dtype,
                                 (inter, hidden),
-                                f32_to_f32_bytes(g_arr),
+                                g_mv,
                             )
-                        )
-                        expanded.append(
-                            (
+                            g_mv.release()
+                            u_mv = _slice_3d_view(
+                                mv, dtype, (num_e, two_inter, hidden), e, inter, two_inter
+                            )
+                            emit_expert_slice(
                                 f"model.layers.{layer_idx}.mlp.experts.{e}.up_proj.weight",
-                                "F32",
+                                dtype,
                                 (inter, hidden),
-                                f32_to_f32_bytes(u_arr),
+                                u_mv,
                             )
-                        )
-                elif m_dn and len(shape) == 3:
-                    layer_idx = m_dn.group(1)
-                    arr = reader.read_f32(raw_name)
-                    num_e, hidden, inter = arr.shape
-                    for e in range(num_e):
-                        d_arr = arr[e]
-                        expanded.append(
-                            (
+                            u_mv.release()
+                    elif m_dn and len(shape) == 3:
+                        layer_idx = m_dn.group(1)
+                        num_e, hidden, inter = shape
+                        for e in range(num_e):
+                            d_mv = _slice_3d_view(mv, dtype, (num_e, hidden, inter), e, 0, hidden)
+                            emit_expert_slice(
                                 f"model.layers.{layer_idx}.mlp.experts.{e}.down_proj.weight",
-                                "F32",
+                                dtype,
                                 (hidden, inter),
-                                f32_to_f32_bytes(d_arr),
+                                d_mv,
                             )
+                            d_mv.release()
+                    else:
+                        is_expert = bool(EXPERT_PROJ_RE.match(norm_name))
+                        is_dense_proj = bool(DENSE_PROJ_RE.match(norm_name))
+                        should_quant = (
+                            quant == "int4-gs64"
+                            and len(shape) == 2
+                            and (is_expert or (quant_dense and is_dense_proj))
                         )
-                else:
-                    expanded.append((norm_name, dtype, shape, raw))
+                        total_tensors += 1
+                        if should_quant:
+                            arr = buffer_to_f32(mv, dtype, shape, norm_name)
+                            q4, scales = quant_int4_grouped(arr, gs=group_size)
+                            writer.add_bytes(norm_name, "U8", tuple(q4.shape), q4.tobytes())
+                            writer.add_bytes(
+                                f"{norm_name}.scales", "F32", tuple(scales.shape), scales.tobytes()
+                            )
+                            quantized_tensors += 1
+                        else:
+                            writer.add_converted_view(norm_name, dtype, shape, mv, target_fp)
+                        writer.maybe_flush()
 
-                for t_name, t_dtype, t_shape, t_raw in expanded:
-                    out_entries = convert_tensor_entry(
-                        t_name,
-                        t_dtype,
-                        t_shape,
-                        t_raw,
-                        quant=quant,
-                        target_fp=target_fp,
-                        quant_dense=quant_dense,
-                        group_size=group_size,
-                    )
-                    total_tensors += 1
-                    if f"{t_name}.scales" in out_entries:
-                        quantized_tensors += 1
-                    for k, v in out_entries.items():
-                        pending[k] = v
-                        pending_bytes += len(v[2])
-                    if pending_bytes >= max_shard_bytes:
-                        flush_shard()
+                    mv.release()
+                    reader.release_tensor(raw_name)
+    finally:
+        writer.close()
 
-    flush_shard()
+    written_shards = writer.written_shards
+    weight_map = writer.weight_map
 
     # Rename single shard to model.safetensors for simplicity
     if len(written_shards) == 1:

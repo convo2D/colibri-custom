@@ -480,6 +480,7 @@ def _gemma4_geometry(config, context, _model_dir):
     layers = _required_int(config, "num_hidden_layers", "gemma4")
     hidden = _required_int(config, "hidden_size", "gemma4")
     kv_heads = _required_int(config, "num_key_value_heads", "gemma4")
+    global_kv_heads = _optional_int(config, "num_global_key_value_heads", kv_heads, minimum=1)
     head_dim = _required_int(config, "head_dim", "gemma4")
     global_head_dim = _optional_int(config, "global_head_dim", head_dim, minimum=1)
     sliding_window = _optional_int(config, "sliding_window", 512, minimum=1)
@@ -493,13 +494,16 @@ def _gemma4_geometry(config, context, _model_dir):
         global_layers = layers // sliding_pattern
         sliding_layers = layers - global_layers
 
-    global_kv = global_layers * context * kv_heads * global_head_dim * 2 * 4
+    global_kv = global_layers * context * global_kv_heads * global_head_dim * 2 * 4
     fixed_kv = sliding_layers * min(context, sliding_window) * kv_heads * head_dim * 2 * 4
 
     intermediate = _optional_int(config, "intermediate_size", hidden * 4, minimum=1)
     moe_intermediate = _optional_int(config, "moe_intermediate_size", 0)
     workspace = (hidden + max(intermediate, moe_intermediate)) * 4
-    return PlannerGeometry(global_kv, fixed_kv, workspace, 1)
+    experts = _optional_int(config, "num_experts", 0)
+    if not experts:
+        experts = _optional_int(config, "num_local_experts", 1, minimum=1)
+    return PlannerGeometry(global_kv, fixed_kv, workspace, max(1, experts))
 
 
 def _glm53_geometry(config, context, _model_dir):
@@ -764,13 +768,39 @@ _GEMMA4_EXPERT = re.compile(
     r"^(?:model\.)?(?:language_model\.)?layers\.(\d+)\.mlp\.experts\.(\d+)\."
     r"(?:gate_proj|up_proj|down_proj)\.(?:weight|scales)$"
 )
+_GEMMA4_FUSED_EXPERT = re.compile(
+    r"^(?:model\.)?(?:language_model\.)?layers\.(\d+)\.(?:mlp\.)?experts\."
+    r"(?:gate_up_proj|down_proj)$"
+)
+
+
+def _gemma4_expert_inventory(name, size, config, _dtype=None):
+    match = _GEMMA4_EXPERT.search(name)
+    if match is not None:
+        return ((int(match.group(1)), int(match.group(2)), size),)
+    fused = _GEMMA4_FUSED_EXPERT.fullmatch(name)
+    if fused is None:
+        return ()
+    experts = _optional_int(config, "num_experts", 0)
+    if not experts:
+        experts = _optional_int(config, "num_local_experts", 0)
+    if not experts or size % experts:
+        return ()
+    per_expert = size // experts
+    layer = int(fused.group(1))
+    return tuple((layer, expert, per_expert) for expert in range(experts))
 
 
 def _gemma4_resident_inventory(name, size, _config, dtype=None):
     if (name.startswith("model.visual.") or
+            name.startswith("model.vision_tower.") or
+            name.startswith("model.embed_vision.") or
             name.startswith("vision_tower.") or
             name.startswith("multi_modal_projector.") or
+            name.startswith("model.multi_modal_projector.") or
             name.startswith("model.audio.") or
+            name.startswith("model.audio_tower.") or
+            name.startswith("model.embed_audio.") or
             name.startswith("audio_tower.")):
         return 0
     return size
@@ -1263,7 +1293,7 @@ FAMILIES = (
         dense_load_ratio=_gemma4_dense_in_ram,
         planner_geometry=_gemma4_geometry,
         planner_unsupported_reason="",
-        expert_inventory=_individual_expert_inventory(_GEMMA4_EXPERT),
+        expert_inventory=_gemma4_expert_inventory,
         resident_inventory=_gemma4_resident_inventory,
         config_section="text_config",
         limits=FamilyLimits(8192, 262144, 1024, 16384, 1, 8, "GEMMA4_MAXT"),

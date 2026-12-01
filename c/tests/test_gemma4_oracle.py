@@ -166,8 +166,8 @@ def build_tiny_gemma4_checkpoint(
         return ("BF16", shape, conv.f32_to_bf16_bytes(arr))
 
     def rand_norm(dim: int) -> Tuple[str, Tuple[int, ...], bytes]:
-        # Gemma RMSNorm applies (1.0 + weight), so small zero-centered weights
-        arr = (rng.standard_normal((dim,)) * 0.05).astype(np.float32)
+        # Gemma4RMSNorm applies direct weight (not 1 + weight), so center around 1.0
+        arr = (1.0 + rng.standard_normal((dim,)) * 0.05).astype(np.float32)
         return ("BF16", (dim,), conv.f32_to_bf16_bytes(arr))
 
     tensors: Dict[str, Tuple[str, Tuple[int, ...], bytes]] = {}
@@ -182,6 +182,7 @@ def build_tiny_gemma4_checkpoint(
         tensors[f"{p}.post_attention_layernorm.weight"] = rand_norm(hidden)
         tensors[f"{p}.pre_feedforward_layernorm.weight"] = rand_norm(hidden)
         tensors[f"{p}.post_feedforward_layernorm.weight"] = rand_norm(hidden)
+        tensors[f"{p}.layer_scalar"] = ("BF16", (1,), conv.f32_to_bf16_bytes(np.array([1.0], dtype=np.float32)))
         tensors[f"{p}.self_attn.q_norm.weight"] = rand_norm(head_dim)
         tensors[f"{p}.self_attn.k_norm.weight"] = rand_norm(head_dim)
         tensors[f"{p}.self_attn.q_proj.weight"] = rand_w((q_dim, hidden))
@@ -190,7 +191,15 @@ def build_tiny_gemma4_checkpoint(
         tensors[f"{p}.self_attn.o_proj.weight"] = rand_w((hidden, q_dim))
 
         if moe:
-            tensors[f"{p}.mlp.gate.weight"] = rand_w((num_local_experts, hidden), scale=0.2)
+            tensors[f"{p}.router.proj.weight"] = rand_w((num_local_experts, hidden), scale=0.2)
+            tensors[f"{p}.router.scale"] = rand_norm(hidden)
+            tensors[f"{p}.router.per_expert_scale"] = rand_norm(num_local_experts)
+            tensors[f"{p}.pre_feedforward_layernorm_2.weight"] = rand_norm(hidden)
+            tensors[f"{p}.post_feedforward_layernorm_1.weight"] = rand_norm(hidden)
+            tensors[f"{p}.post_feedforward_layernorm_2.weight"] = rand_norm(hidden)
+            tensors[f"{p}.mlp.gate_proj.weight"] = rand_w((intermediate_size, hidden))
+            tensors[f"{p}.mlp.up_proj.weight"] = rand_w((intermediate_size, hidden))
+            tensors[f"{p}.mlp.down_proj.weight"] = rand_w((hidden, intermediate_size))
             for e in range(num_local_experts):
                 tensors[f"{p}.mlp.experts.{e}.gate_proj.weight"] = rand_w(
                     (moe_intermediate_size, hidden)
@@ -205,6 +214,146 @@ def build_tiny_gemma4_checkpoint(
             tensors[f"{p}.mlp.gate_proj.weight"] = rand_w((intermediate_size, hidden))
             tensors[f"{p}.mlp.up_proj.weight"] = rand_w((intermediate_size, hidden))
             tensors[f"{p}.mlp.down_proj.weight"] = rand_w((hidden, intermediate_size))
+
+    conv.write_safetensors(out_dir / "model.safetensors", tensors, metadata={"format": "pt"})
+    (out_dir / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    tok_json, _ = make_bytelevel_vocab(vocab_size)
+    (out_dir / "tokenizer.json").write_text(json.dumps(tok_json, indent=2), encoding="utf-8")
+    return cfg
+
+
+def build_tiny_26b_a4b_checkpoint(
+    out_dir: Path,
+    *,
+    seed: int = SEED_MOE,
+    hidden: int = 128,
+    n_layers: int = 4,
+    n_heads: int = 4,
+    n_kv_heads: int = 2,
+    n_global_kv_heads: int = 1,
+    head_dim: int = 32,
+    global_head_dim: int = 64,
+    intermediate_size: int = 192,
+    moe_intermediate_size: int = 64,
+    num_experts: int = 8,
+    top_k_experts: int = 2,
+    vocab_size: int = 256,
+    sliding_window: int = 16,
+    final_logit_softcapping: float = 30.0,
+) -> dict:
+    """Create a tiny HF-layout 26B-A4B MoE BF16 checkpoint with fused experts + multimodal prefixes."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(seed)
+
+    layer_types = ["sliding_attention"] * (n_layers - 1) + ["full_attention"]
+    cfg: dict = {
+        "architectures": ["Gemma4ForConditionalGeneration"],
+        "model_type": "gemma4",
+        "tie_word_embeddings": True,
+        "eos_token_id": [EOS_TOKEN_ID, 106],
+        "text_config": {
+            "model_type": "gemma4_text",
+            "dtype": "bfloat16",
+            "vocab_size": vocab_size,
+            "bos_token_id": BOS_TOKEN_ID,
+            "eos_token_id": EOS_TOKEN_ID,
+            "pad_token_id": PAD_TOKEN_ID,
+            "hidden_size": hidden,
+            "num_hidden_layers": n_layers,
+            "rms_norm_eps": 1e-6,
+            "num_attention_heads": n_heads,
+            "num_key_value_heads": n_kv_heads,
+            "num_global_key_value_heads": n_global_kv_heads,
+            "head_dim": head_dim,
+            "global_head_dim": global_head_dim,
+            "attention_k_eq_v": True,
+            "sliding_window": sliding_window,
+            "final_logit_softcapping": final_logit_softcapping,
+            "layer_types": layer_types,
+            "rope_parameters": {
+                "sliding_attention": {"rope_type": "default", "rope_theta": 10000.0},
+                "full_attention": {
+                    "rope_type": "proportional",
+                    "rope_theta": 1000000.0,
+                    "partial_rotary_factor": 0.25,
+                },
+            },
+            "enable_moe_block": True,
+            "num_experts": num_experts,
+            "top_k_experts": top_k_experts,
+            "moe_intermediate_size": moe_intermediate_size,
+            "intermediate_size": intermediate_size,
+            "hidden_activation": "gelu_pytorch_tanh",
+            "hidden_size_per_layer_input": 0,
+            "num_kv_shared_layers": 0,
+            "use_double_wide_mlp": False,
+        },
+    }
+
+    def rand_w(shape: Tuple[int, ...], scale: float = 0.08) -> Tuple[str, Tuple[int, ...], bytes]:
+        arr = (rng.standard_normal(shape) * scale).astype(np.float32)
+        return ("BF16", shape, conv.f32_to_bf16_bytes(arr))
+
+    def rand_norm(dim: int) -> Tuple[str, Tuple[int, ...], bytes]:
+        arr = (1.0 + rng.standard_normal((dim,)) * 0.05).astype(np.float32)
+        return ("BF16", (dim,), conv.f32_to_bf16_bytes(arr))
+
+    tensors: Dict[str, Tuple[str, Tuple[int, ...], bytes]] = {
+        # Non-text tensors that must be stripped by convert_gemma4.py
+        "model.vision_tower.patch_embed.weight": rand_w((4, 4)),
+        "model.embed_vision.proj.weight": rand_w((4, 4)),
+        "model.audio_tower.conv.weight": rand_w((4, 4)),
+        "model.embed_audio.proj.weight": rand_w((4, 4)),
+        "vision_tower.dummy.weight": rand_w((4, 4)),
+        "multi_modal_projector.dummy.weight": rand_w((4, 4)),
+        # Text tensors under model.language_model.
+        "model.language_model.embed_tokens.weight": rand_w((vocab_size, hidden), scale=0.1),
+        "model.language_model.norm.weight": rand_norm(hidden),
+    }
+
+    for l in range(n_layers):
+        p = f"model.language_model.layers.{l}"
+        is_global = layer_types[l] == "full_attention"
+        hd = global_head_dim if is_global else head_dim
+        kvh = n_global_kv_heads if is_global else n_kv_heads
+        q_dim = n_heads * hd
+        kv_dim = kvh * hd
+
+        for ln_name in (
+            "input_layernorm",
+            "post_attention_layernorm",
+            "pre_feedforward_layernorm",
+            "post_feedforward_layernorm_1",
+            "pre_feedforward_layernorm_2",
+            "post_feedforward_layernorm_2",
+            "post_feedforward_layernorm",
+        ):
+            tensors[f"{p}.{ln_name}.weight"] = rand_norm(hidden)
+        scalar = np.array([0.95 + 0.02 * l], dtype=np.float32)
+        tensors[f"{p}.layer_scalar"] = ("BF16", (1,), conv.f32_to_bf16_bytes(scalar))
+
+        tensors[f"{p}.self_attn.q_norm.weight"] = rand_norm(hd)
+        tensors[f"{p}.self_attn.k_norm.weight"] = rand_norm(hd)
+        tensors[f"{p}.self_attn.q_proj.weight"] = rand_w((q_dim, hidden))
+        tensors[f"{p}.self_attn.k_proj.weight"] = rand_w((kv_dim, hidden))
+        if not is_global:
+            tensors[f"{p}.self_attn.v_proj.weight"] = rand_w((kv_dim, hidden))
+        tensors[f"{p}.self_attn.o_proj.weight"] = rand_w((hidden, q_dim))
+
+        tensors[f"{p}.mlp.gate_proj.weight"] = rand_w((intermediate_size, hidden))
+        tensors[f"{p}.mlp.up_proj.weight"] = rand_w((intermediate_size, hidden))
+        tensors[f"{p}.mlp.down_proj.weight"] = rand_w((hidden, intermediate_size))
+
+        tensors[f"{p}.router.proj.weight"] = rand_w((num_experts, hidden), scale=0.2)
+        tensors[f"{p}.router.scale"] = rand_norm(hidden)
+        tensors[f"{p}.router.per_expert_scale"] = rand_norm(num_experts)
+
+        tensors[f"{p}.experts.gate_up_proj"] = rand_w(
+            (num_experts, 2 * moe_intermediate_size, hidden)
+        )
+        tensors[f"{p}.experts.down_proj"] = rand_w(
+            (num_experts, hidden, moe_intermediate_size)
+        )
 
     conv.write_safetensors(out_dir / "model.safetensors", tensors, metadata={"format": "pt"})
     (out_dir / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
@@ -255,11 +404,16 @@ def load_weights_f32(model_dir: Path) -> Dict[str, np.ndarray]:
     return out
 
 
-def gemma_rmsnorm(x: np.ndarray, w: np.ndarray, eps: float) -> np.ndarray:
+def rmsnorm_no_scale(x: np.ndarray, eps: float) -> np.ndarray:
     x_f32 = x.astype(np.float32)
     ss = np.mean(x_f32 * x_f32, axis=-1, keepdims=True)
     inv = 1.0 / np.sqrt(ss + np.float32(eps))
-    return (x_f32 * inv * (1.0 + w.astype(np.float32))).astype(np.float32)
+    return (x_f32 * inv).astype(np.float32)
+
+
+def gemma4_rmsnorm(x: np.ndarray, w: np.ndarray, eps: float) -> np.ndarray:
+    """Gemma4RMSNorm applies direct weight (not 1 + weight)."""
+    return (rmsnorm_no_scale(x, eps) * w.astype(np.float32)).astype(np.float32)
 
 
 def gelu_tanh(x: np.ndarray) -> np.ndarray:
@@ -267,10 +421,21 @@ def gelu_tanh(x: np.ndarray) -> np.ndarray:
     return (np.float32(0.5) * x * (np.float32(1.0) + np.tanh(c))).astype(np.float32)
 
 
-def apply_rope(x: np.ndarray, pos: int, head_dim: int, theta: float) -> np.ndarray:
+def apply_rope(
+    x: np.ndarray,
+    pos: int,
+    head_dim: int,
+    theta: float,
+    partial_rotary_factor: float = 1.0,
+) -> np.ndarray:
     half = head_dim // 2
+    rope_angles = int(partial_rotary_factor * half)
     idx = np.arange(half, dtype=np.float32)
-    inv_freq = np.float32(1.0) / (np.float32(theta) ** (np.float32(2.0) * idx / np.float32(head_dim)))
+    inv_freq = np.where(
+        idx < rope_angles,
+        np.float32(1.0) / (np.float32(theta) ** (np.float32(2.0) * idx / np.float32(head_dim))),
+        np.float32(0.0),
+    )
     angles = np.float32(pos) * inv_freq
     cs = np.cos(angles).astype(np.float32)
     sn = np.sin(angles).astype(np.float32)
@@ -288,32 +453,45 @@ def softmax(x: np.ndarray) -> np.ndarray:
 def run_reference_forward(
     model_dir: Path, prompt_ids: Optional[List[int]] = None, n_greedy: int = N_GREEDY
 ) -> dict:
-    """Run exact Gemma 4 reference forward pass and save ref.json."""
+    """Run exact Gemma 4 reference forward pass (matching #36 spec) and save ref.json."""
     if prompt_ids is None:
         prompt_ids = [BOS_TOKEN_ID]
     cfg = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
+    if isinstance(cfg.get("text_config"), dict):
+        merged = dict(cfg)
+        for k, v in cfg["text_config"].items():
+            merged.setdefault(k, v)
+        cfg = merged
     w = load_weights_f32(model_dir)
 
     hidden = int(cfg["hidden_size"])
     n_layers = int(cfg["num_hidden_layers"])
     n_heads = int(cfg["num_attention_heads"])
     n_kv_heads = int(cfg["num_key_value_heads"])
+    n_global_kv_heads = int(cfg.get("num_global_key_value_heads", n_kv_heads))
     head_dim = int(cfg["head_dim"])
+    global_head_dim = int(cfg.get("global_head_dim", head_dim))
     eps = float(cfg.get("rms_norm_eps", 1e-6))
     sliding_window = int(cfg.get("sliding_window", 16))
     sliding_pattern = int(cfg.get("sliding_window_pattern", 4))
     layer_types = cfg.get("layer_types")
-    rope_theta = float(cfg.get("rope_theta", 1000000.0))
-    rope_local = float(cfg.get("rope_local_base_freq", 10000.0))
-    q_scalar = float(cfg.get("query_pre_attn_scalar", head_dim))
-    attn_scale = np.float32(1.0 / math.sqrt(q_scalar))
+    attention_k_eq_v = bool(cfg.get("attention_k_eq_v", False))
+
+    rope_params = cfg.get("rope_parameters", {})
+    sliding_rp = rope_params.get("sliding_attention", {}) if isinstance(rope_params, dict) else {}
+    full_rp = rope_params.get("full_attention", {}) if isinstance(rope_params, dict) else {}
+    rope_theta = float(full_rp.get("rope_theta", cfg.get("rope_theta", 1000000.0)))
+    rope_local = float(sliding_rp.get("rope_theta", cfg.get("rope_local_base_freq", 10000.0)))
+    full_rotary_factor = float(full_rp.get("partial_rotary_factor", 1.0))
+    sliding_rotary_factor = float(sliding_rp.get("partial_rotary_factor", 1.0))
+
+    # Gemma 4 attention uses scaling=1.0 (qk_norm replaces 1/sqrt(head_dim))
     attn_cap = float(cfg.get("attn_logit_softcapping", 0.0))
     final_cap = float(cfg.get("final_logit_softcapping", 0.0))
     embed_scale = np.float32(math.sqrt(hidden))
-    kv_group = n_heads // n_kv_heads
 
-    num_experts = int(cfg.get("num_local_experts", cfg.get("num_experts", 0)))
-    top_k = int(cfg.get("num_experts_per_tok", 2))
+    num_experts = int(cfg.get("num_experts", cfg.get("num_local_experts", 0)))
+    top_k = int(cfg.get("top_k_experts", cfg.get("num_experts_per_tok", 2)))
 
     embed = w["model.embed_tokens.weight"]
     final_norm = w["model.norm.weight"]
@@ -331,60 +509,85 @@ def run_reference_forward(
             else:
                 is_global = ((l + 1) % sliding_pattern) == 0
 
-            xb = gemma_rmsnorm(x, w[f"{p}.input_layernorm.weight"], eps)
-            q = (xb @ w[f"{p}.self_attn.q_proj.weight"].T).reshape(n_heads, head_dim)
-            k = (xb @ w[f"{p}.self_attn.k_proj.weight"].T).reshape(n_kv_heads, head_dim)
-            v = (xb @ w[f"{p}.self_attn.v_proj.weight"].T).reshape(n_kv_heads, head_dim)
+            hd = global_head_dim if is_global else head_dim
+            kvh_count = n_global_kv_heads if is_global else n_kv_heads
+            kv_group = n_heads // kvh_count
 
-            q = gemma_rmsnorm(q, w[f"{p}.self_attn.q_norm.weight"], eps)
-            k = gemma_rmsnorm(k, w[f"{p}.self_attn.k_norm.weight"], eps)
+            xb = gemma4_rmsnorm(x, w[f"{p}.input_layernorm.weight"], eps)
+            q = (xb @ w[f"{p}.self_attn.q_proj.weight"].T).reshape(n_heads, hd)
+            k_raw = (xb @ w[f"{p}.self_attn.k_proj.weight"].T).reshape(kvh_count, hd)
+            if attention_k_eq_v and is_global and f"{p}.self_attn.v_proj.weight" not in w:
+                v_raw = k_raw
+            else:
+                v_raw = (xb @ w[f"{p}.self_attn.v_proj.weight"].T).reshape(kvh_count, hd)
+
+            q = gemma4_rmsnorm(q, w[f"{p}.self_attn.q_norm.weight"], eps)
+            k = gemma4_rmsnorm(k_raw, w[f"{p}.self_attn.k_norm.weight"], eps)
+            v = rmsnorm_no_scale(v_raw, eps)
 
             theta = rope_theta if is_global else rope_local
-            q = apply_rope(q, pos, head_dim, theta)
-            k = apply_rope(k, pos, head_dim, theta)
+            rotary_factor = full_rotary_factor if is_global else sliding_rotary_factor
+            q = apply_rope(q, pos, hd, theta, rotary_factor)
+            k = apply_rope(k, pos, hd, theta, rotary_factor)
 
             k_cache[l].append(k)
             v_cache[l].append(v)
 
             start = 0 if is_global else max(0, pos - sliding_window + 1)
-            ks = np.stack(k_cache[l][start : pos + 1], axis=0)  # [T, n_kv_heads, head_dim]
+            ks = np.stack(k_cache[l][start : pos + 1], axis=0)  # [T, kvh_count, hd]
             vs = np.stack(v_cache[l][start : pos + 1], axis=0)
 
-            attn_out = np.zeros((n_heads, head_dim), dtype=np.float32)
+            attn_out = np.zeros((n_heads, hd), dtype=np.float32)
             for h in range(n_heads):
                 kvh = h // kv_group
-                scores = (ks[:, kvh, :] @ q[h]) * attn_scale
+                scores = ks[:, kvh, :] @ q[h]
                 if attn_cap > 0.0:
                     scores = np.float32(attn_cap) * np.tanh(scores / np.float32(attn_cap))
                 probs = softmax(scores)
                 attn_out[h] = probs @ vs[:, kvh, :]
 
             xb = attn_out.reshape(-1) @ w[f"{p}.self_attn.o_proj.weight"].T
-            xb = gemma_rmsnorm(xb, w[f"{p}.post_attention_layernorm.weight"], eps)
+            xb = gemma4_rmsnorm(xb, w[f"{p}.post_attention_layernorm.weight"], eps)
             x = x + xb
 
-            xb = gemma_rmsnorm(x, w[f"{p}.pre_feedforward_layernorm.weight"], eps)
+            res = x
+            xb1 = gemma4_rmsnorm(res, w[f"{p}.pre_feedforward_layernorm.weight"], eps)
+            g = xb1 @ w[f"{p}.mlp.gate_proj.weight"].T
+            u = xb1 @ w[f"{p}.mlp.up_proj.weight"].T
+            dense_out = (gelu_tanh(g) * u) @ w[f"{p}.mlp.down_proj.weight"].T
+
             if num_experts > 0:
-                router_logits = xb @ w[f"{p}.mlp.gate.weight"].T
-                r_probs = softmax(router_logits)
+                h1 = gemma4_rmsnorm(dense_out, w[f"{p}.post_feedforward_layernorm_1.weight"], eps)
+
+                # Gemma4TextRouter
+                r_in = (
+                    rmsnorm_no_scale(res, eps)
+                    * w[f"{p}.router.scale"]
+                    * np.float32(1.0 / math.sqrt(hidden))
+                )
+                r_probs = softmax(r_in @ w[f"{p}.router.proj.weight"].T)
                 top_idx = np.argsort(-r_probs, kind="stable")[:top_k]
                 top_w = r_probs[top_idx]
                 top_w = top_w / np.sum(top_w)
-                mlp_out = np.zeros_like(x)
+                top_w = top_w * w[f"{p}.router.per_expert_scale"][top_idx]
+
+                xb2 = gemma4_rmsnorm(res, w[f"{p}.pre_feedforward_layernorm_2.weight"], eps)
+                exp_out = np.zeros_like(res)
                 for j, e in enumerate(top_idx):
-                    eg = xb @ w[f"{p}.mlp.experts.{e}.gate_proj.weight"].T
-                    eu = xb @ w[f"{p}.mlp.experts.{e}.up_proj.weight"].T
+                    eg = xb2 @ w[f"{p}.mlp.experts.{e}.gate_proj.weight"].T
+                    eu = xb2 @ w[f"{p}.mlp.experts.{e}.up_proj.weight"].T
                     ed = (gelu_tanh(eg) * eu) @ w[f"{p}.mlp.experts.{e}.down_proj.weight"].T
-                    mlp_out += top_w[j] * ed
+                    exp_out += top_w[j] * ed
+                h2 = gemma4_rmsnorm(exp_out, w[f"{p}.post_feedforward_layernorm_2.weight"], eps)
+                ffw_out = gemma4_rmsnorm(h1 + h2, w[f"{p}.post_feedforward_layernorm.weight"], eps)
             else:
-                g = xb @ w[f"{p}.mlp.gate_proj.weight"].T
-                u = xb @ w[f"{p}.mlp.up_proj.weight"].T
-                mlp_out = (gelu_tanh(g) * u) @ w[f"{p}.mlp.down_proj.weight"].T
+                ffw_out = gemma4_rmsnorm(dense_out, w[f"{p}.post_feedforward_layernorm.weight"], eps)
 
-            xb = gemma_rmsnorm(mlp_out, w[f"{p}.post_feedforward_layernorm.weight"], eps)
-            x = x + xb
+            x = res + ffw_out
+            if f"{p}.layer_scalar" in w:
+                x = x * w[f"{p}.layer_scalar"][0]
 
-        xb = gemma_rmsnorm(x, final_norm, eps)
+        xb = gemma4_rmsnorm(x, final_norm, eps)
         logits = xb @ lm_head.T
         if final_cap > 0.0:
             logits = np.float32(final_cap) * np.tanh(logits / np.float32(final_cap))
@@ -586,6 +789,60 @@ class Gemma4OracleTests(unittest.TestCase):
             self.assertEqual(len(ref["step0_logits"]), 256)
             self.assertEqual(len(ref["greedy_ids"]), N_GREEDY)
             self._verify_c_engine(fp16_dir, ref)
+
+    def test_26b_a4b_moe_conversion_and_oracle(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gemma4_26b_") as tmp:
+            hf_dir = Path(tmp) / "hf_26b_a4b"
+            bf16_dir = Path(tmp) / "converted_bf16"
+            i4_dir = Path(tmp) / "converted_int4_gs64"
+            build_tiny_26b_a4b_checkpoint(hf_dir, seed=SEED_MOE)
+
+            # Convert passthrough BF16 (strips multimodal, splits fused experts)
+            stats_bf16 = conv.convert_checkpoint(hf_dir, bf16_dir, quant="none")
+            self.assertEqual(stats_bf16["quantized_tensors"], 0)
+            self.assertLess(peak_rss_gb(), 2.0)
+
+            with conv.SafetensorsReader(bf16_dir / "model.safetensors") as r:
+                keys = set(r.keys())
+                for k in keys:
+                    self.assertFalse(k.startswith(conv.NON_TEXT_PREFIXES), f"Unstripped key: {k}")
+                    self.assertFalse(k.startswith("model.language_model."), f"Unstripped prefix: {k}")
+                self.assertIn("model.layers.0.router.proj.weight", keys)
+                self.assertIn("model.layers.0.router.scale", keys)
+                self.assertIn("model.layers.0.router.per_expert_scale", keys)
+                self.assertIn("model.layers.0.mlp.gate_proj.weight", keys)
+                self.assertIn("model.layers.0.layer_scalar", keys)
+                self.assertIn("model.layers.0.pre_feedforward_layernorm_2.weight", keys)
+                self.assertIn("model.layers.0.post_feedforward_layernorm_1.weight", keys)
+                self.assertIn("model.layers.0.post_feedforward_layernorm_2.weight", keys)
+                self.assertIn("model.layers.0.mlp.experts.0.gate_proj.weight", keys)
+                self.assertIn("model.layers.0.mlp.experts.0.up_proj.weight", keys)
+                self.assertIn("model.layers.0.mlp.experts.0.down_proj.weight", keys)
+                self.assertNotIn("model.layers.3.self_attn.v_proj.weight", keys)
+
+            cfg_out = json.loads((bf16_dir / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg_out["num_experts"], 8)
+            self.assertEqual(cfg_out["top_k_experts"], 2)
+            self.assertEqual(cfg_out["num_global_key_value_heads"], 1)
+            self.assertTrue(cfg_out["attention_k_eq_v"])
+
+            ref_bf16 = run_reference_forward(bf16_dir)
+            self.assertEqual(len(ref_bf16["step0_logits"]), 256)
+            self.assertEqual(len(ref_bf16["greedy_ids"]), N_GREEDY)
+            self._verify_c_engine(bf16_dir, ref_bf16)
+
+            # Convert to int4-gs64
+            stats_i4 = conv.convert_checkpoint(hf_dir, i4_dir, quant="int4-gs64")
+            self.assertEqual(stats_i4["quantized_tensors"], 4 * 8 * 3)
+            self.assertLess(peak_rss_gb(), 2.0)
+
+            ref_i4 = run_reference_forward(i4_dir)
+            cos_quant = cosine_similarity(
+                np.array(ref_bf16["step0_logits"], dtype=np.float32),
+                np.array(ref_i4["step0_logits"], dtype=np.float32),
+            )
+            self.assertGreater(cos_quant, 0.95, f"26B-A4B int4-gs64 vs bf16 cosine too low: {cos_quant}")
+            self._verify_c_engine(i4_dir, ref_i4)
 
 
 if __name__ == "__main__":
