@@ -48,13 +48,15 @@
 
 /* ---------- config ---------- */
 typedef struct {
-    int hidden, n_layers, n_heads, n_kv_heads;
+    int hidden, n_layers, n_heads, n_kv_heads, n_global_kv_heads;
     int head_dim, global_head_dim;
     int inter, moe_inter, vocab, max_t;
     int sliding_window, sliding_pattern;
     int n_experts, top_k, norm_topk_prob;
     int tied_head, bos_id;
+    int attention_k_eq_v, gemma4_exact;
     float theta, local_theta, eps;
+    float global_partial_rotary, local_partial_rotary;
     float query_pre_attn_scalar;
     float attn_softcap, final_softcap;
     float embed_scale;
@@ -124,12 +126,18 @@ typedef struct {
 /* ---------- per-layer weights ---------- */
 typedef struct {
     float *in_ln, *post_attn_ln, *pre_ffw_ln, *post_ffw_ln;
+    float *post_ffw_ln_1, *pre_ffw_ln_2, *post_ffw_ln_2;
     float *q_norm, *k_norm;
+    float *router_scale, *per_expert_scale;
+    float layer_scalar;
     Weight q_proj, k_proj, v_proj, o_proj;
     Weight gate_proj, up_proj, down_proj;
     Weight router;
     int is_global;
     int head_dim;
+    int n_kv_heads;
+    int has_v_proj;
+    int has_dense_mlp;
 } Layer;
 
 /* ---------- per-conversation KV slot ---------- */
@@ -172,10 +180,33 @@ static void rmsnorm_gemma(float *out, const float *x, const float *w, int n, flo
     }
 }
 
-/* HF half-split RoPE: pairs (i, i + head_dim/2) */
-static void apply_rope_half(float *vec, int pos, int head_dim, float theta) {
+static void rmsnorm_exact(float *out, const float *x, const float *w, int n, float eps) {
+    double ss = 0.0;
+    #pragma omp simd reduction(+:ss)
+    for (int i = 0; i < n; i++) ss += (double)x[i] * (double)x[i];
+    float scale = (float)(1.0 / sqrt(ss / (double)n + (double)eps));
+    if (w) {
+        #pragma omp simd
+        for (int i = 0; i < n; i++) out[i] = x[i] * scale * w[i];
+    } else {
+        #pragma omp simd
+        for (int i = 0; i < n; i++) out[i] = x[i] * scale;
+    }
+}
+
+static inline void apply_rmsnorm(float *out, const float *x, const float *w, int n, float eps, int direct_weight) {
+    if (direct_weight) rmsnorm_exact(out, x, w, n, eps);
+    else rmsnorm_gemma(out, x, w, n, eps);
+}
+
+/* HF half-split RoPE: pairs (i, i + head_dim/2), with optional proportional partial_rotary_factor */
+static void apply_rope_half(float *vec, int pos, int head_dim, float theta, float partial_rotary_factor) {
     int half = head_dim / 2;
-    for (int i = 0; i < half; i++) {
+    int rope_angles = half;
+    if (partial_rotary_factor > 0.0f && partial_rotary_factor < 1.0f) {
+        rope_angles = (int)(partial_rotary_factor * (float)half);
+    }
+    for (int i = 0; i < rope_angles; i++) {
         float freq = 1.0f / powf(theta, (float)(2 * i) / (float)head_dim);
         float val = (float)pos * freq;
         float cos_val = cosf(val);
@@ -588,6 +619,10 @@ static ColiExpertStore *gemma4_expert_store_open(shards *S, int n_layers, int n_
         st->slots[i].expert = -1;
     }
     pthread_mutex_init(&st->mutex, NULL);
+    size_t est_per_expert = (size_t)moe_inter * (size_t)hidden * 3 / 2 +
+                            (size_t)moe_inter * (size_t)((hidden + 63) / 64) * sizeof(float) * 2 +
+                            (size_t)hidden * (size_t)((moe_inter + 63) / 64) * sizeof(float);
+    st->stats.capacity_bytes = (uint64_t)cap_slots * (uint64_t)est_per_expert;
     store->ops = &ops;
     store->state = st;
     return store;
@@ -649,10 +684,17 @@ static void load_gemma4_model(Model *m, const char *model_dir, int n_slots, int 
     jval *src = tc ? tc : root;
 
     Cfg *c = &m->c;
+    jval *mt = json_get(src, "model_type");
+    if (!mt || mt->t != J_STR) mt = json_get(root, "model_type");
+    int is_gemma4_type = (mt && mt->t == J_STR &&
+                          (strcmp(mt->str, "gemma4") == 0 || strcmp(mt->str, "gemma4_text") == 0));
+
     c->hidden = j_int2(src, root, "hidden_size", 1152);
     c->n_layers = j_int2(src, root, "num_hidden_layers", 26);
     c->n_heads = j_int2(src, root, "num_attention_heads", 4);
     c->n_kv_heads = j_int2(src, root, "num_key_value_heads", c->n_heads);
+    c->n_global_kv_heads = j_int2(src, root, "num_global_key_value_heads", c->n_kv_heads);
+    c->attention_k_eq_v = j_bool2(src, root, "attention_k_eq_v", 0);
     c->head_dim = j_int2(src, root, "head_dim", 256);
     c->global_head_dim = j_int2(src, root, "global_head_dim", c->head_dim);
     c->inter = j_int2(src, root, "intermediate_size", 6912);
@@ -661,18 +703,50 @@ static void load_gemma4_model(Model *m, const char *model_dir, int n_slots, int 
     c->sliding_pattern = j_int2(src, root, "sliding_window_pattern", 6);
     c->theta = j_float2(src, root, "rope_theta", 1000000.0f);
     c->local_theta = j_float2(src, root, "rope_local_base_freq", c->theta);
+    c->global_partial_rotary = 1.0f;
+    c->local_partial_rotary = 1.0f;
+
+    jval *rp = json_get(src, "rope_parameters");
+    if (!rp || rp->t != J_OBJ) rp = json_get(root, "rope_parameters");
+    if (rp && rp->t == J_OBJ) {
+        jval *fa = json_get(rp, "full_attention");
+        if (fa && fa->t == J_OBJ) {
+            c->theta = j_float2(fa, NULL, "rope_theta", c->theta);
+            jval *rt = json_get(fa, "rope_type");
+            if (rt && rt->t == J_STR && strcmp(rt->str, "proportional") == 0) {
+                c->global_partial_rotary = j_float2(fa, NULL, "partial_rotary_factor", 1.0f);
+            }
+        }
+        jval *sa = json_get(rp, "sliding_attention");
+        if (sa && sa->t == J_OBJ) {
+            c->local_theta = j_float2(sa, NULL, "rope_theta", c->local_theta);
+            jval *rt = json_get(sa, "rope_type");
+            if (rt && rt->t == J_STR && strcmp(rt->str, "proportional") == 0) {
+                c->local_partial_rotary = j_float2(sa, NULL, "partial_rotary_factor", 1.0f);
+            }
+        }
+    }
+
     c->eps = j_float2(src, root, "rms_norm_eps", 1e-6f);
-    float qpas = j_float2(src, root, "query_pre_attn_scalar", (float)c->head_dim);
-    c->query_pre_attn_scalar = (qpas > 0.0f) ? (1.0f / sqrtf(qpas)) : (1.0f / sqrtf((float)c->head_dim));
+    jval *qpas_v = json_get(src, "query_pre_attn_scalar");
+    if (!qpas_v || qpas_v->t != J_NUM) qpas_v = json_get(root, "query_pre_attn_scalar");
+    if (qpas_v && qpas_v->t == J_NUM && qpas_v->num > 0.0) {
+        c->query_pre_attn_scalar = 1.0f / sqrtf((float)qpas_v->num);
+    } else {
+        c->query_pre_attn_scalar = 1.0f;
+    }
     c->attn_softcap = j_float2(src, root, "attn_logit_softcapping", 0.0f);
     c->final_softcap = j_float2(src, root, "final_logit_softcapping", 0.0f);
     c->embed_scale = sqrtf((float)c->hidden);
     c->bos_id = j_int2(src, root, "bos_token_id", 2);
 
+    int enable_moe = j_bool2(src, root, "enable_moe_block", 1);
     c->n_experts = j_int2(src, root, "num_local_experts", 0);
     if (c->n_experts == 0) c->n_experts = j_int2(src, root, "num_experts", 0);
     if (c->n_experts == 0) c->n_experts = j_int2(src, root, "n_routed_experts", 0);
+    if (!enable_moe) c->n_experts = 0;
     c->top_k = j_int2(src, root, "num_experts_per_tok", 0);
+    if (c->top_k == 0) c->top_k = j_int2(src, root, "top_k_experts", 0);
     if (c->top_k > GEMMA4_MAX_TOPK) c->top_k = GEMMA4_MAX_TOPK;
     c->moe_inter = j_int2(src, root, "moe_intermediate_size", c->inter);
     c->norm_topk_prob = j_bool2(src, root, "norm_topk_prob", 1);
@@ -718,6 +792,11 @@ static void load_gemma4_model(Model *m, const char *model_dir, int n_slots, int 
 
     st_init(&m->S, model_dir);
 
+    c->gemma4_exact = is_gemma4_type &&
+        (st_has(&m->S, "model.layers.0.layer_scalar") ||
+         st_has(&m->S, "model.layers.0.router.scale") ||
+         st_has(&m->S, "model.layers.0.pre_feedforward_layernorm_2.weight"));
+
     load_weight(&m->S, "model.embed_tokens.weight", &m->embed, c->vocab, c->hidden);
     m->final_norm = falloc(c->hidden);
     st_read_f32(&m->S, "model.norm.weight", m->final_norm, 0);
@@ -735,8 +814,11 @@ static void load_gemma4_model(Model *m, const char *model_dir, int n_slots, int 
         Layer *L = &m->L[l];
         L->is_global = c->layer_is_global[l];
         L->head_dim = L->is_global ? c->global_head_dim : c->head_dim;
+        L->n_kv_heads = L->is_global ? c->n_global_kv_heads : c->n_kv_heads;
+        L->has_v_proj = !(c->attention_k_eq_v && L->is_global);
+        L->layer_scalar = 1.0f;
         int q_dim = c->n_heads * L->head_dim;
-        int kv_dim = c->n_kv_heads * L->head_dim;
+        int kv_dim = L->n_kv_heads * L->head_dim;
         char key[256];
 
         #define LOAD_LN(suffix, ptr, count) \
@@ -744,42 +826,81 @@ static void load_gemma4_model(Model *m, const char *model_dir, int n_slots, int 
             ptr = falloc(count); \
             st_read_f32(&m->S, key, ptr, 0);
 
+        #define LOAD_LN_OPT(suffix, ptr, count) \
+            snprintf(key, sizeof(key), "model.layers.%d." suffix, l); \
+            if (st_has(&m->S, key)) { \
+                ptr = falloc(count); \
+                st_read_f32(&m->S, key, ptr, 0); \
+            }
+
         LOAD_LN("input_layernorm.weight", L->in_ln, c->hidden);
         LOAD_LN("post_attention_layernorm.weight", L->post_attn_ln, c->hidden);
         LOAD_LN("pre_feedforward_layernorm.weight", L->pre_ffw_ln, c->hidden);
         LOAD_LN("post_feedforward_layernorm.weight", L->post_ffw_ln, c->hidden);
         LOAD_LN("self_attn.q_norm.weight", L->q_norm, L->head_dim);
         LOAD_LN("self_attn.k_norm.weight", L->k_norm, L->head_dim);
+        if (c->gemma4_exact) {
+            LOAD_LN_OPT("post_feedforward_layernorm_1.weight", L->post_ffw_ln_1, c->hidden);
+            LOAD_LN_OPT("pre_feedforward_layernorm_2.weight", L->pre_ffw_ln_2, c->hidden);
+            LOAD_LN_OPT("post_feedforward_layernorm_2.weight", L->post_ffw_ln_2, c->hidden);
+            snprintf(key, sizeof(key), "model.layers.%d.layer_scalar", l);
+            if (st_has(&m->S, key)) {
+                st_read_f32(&m->S, key, &L->layer_scalar, 0);
+            }
+        }
+        #undef LOAD_LN_OPT
         #undef LOAD_LN
 
         snprintf(key, sizeof(key), "model.layers.%d.self_attn.q_proj.weight", l);
         load_weight(&m->S, key, &L->q_proj, q_dim, c->hidden);
         snprintf(key, sizeof(key), "model.layers.%d.self_attn.k_proj.weight", l);
         load_weight(&m->S, key, &L->k_proj, kv_dim, c->hidden);
-        snprintf(key, sizeof(key), "model.layers.%d.self_attn.v_proj.weight", l);
-        load_weight(&m->S, key, &L->v_proj, kv_dim, c->hidden);
+        if (L->has_v_proj) {
+            snprintf(key, sizeof(key), "model.layers.%d.self_attn.v_proj.weight", l);
+            load_weight(&m->S, key, &L->v_proj, kv_dim, c->hidden);
+        }
         snprintf(key, sizeof(key), "model.layers.%d.self_attn.o_proj.weight", l);
         load_weight(&m->S, key, &L->o_proj, c->hidden, q_dim);
 
         if (c->n_experts > 0) {
-            snprintf(key, sizeof(key), "model.layers.%d.mlp.gate.weight", l);
+            snprintf(key, sizeof(key), "model.layers.%d.router.proj.weight", l);
             if (!st_has(&m->S, key)) {
                 snprintf(key, sizeof(key), "model.layers.%d.mlp.router.proj.weight", l);
             }
+            if (!st_has(&m->S, key)) {
+                snprintf(key, sizeof(key), "model.layers.%d.mlp.gate.weight", l);
+            }
             load_weight(&m->S, key, &L->router, c->n_experts, c->hidden);
-        } else {
+            if (c->gemma4_exact) {
+                snprintf(key, sizeof(key), "model.layers.%d.router.scale", l);
+                if (st_has(&m->S, key)) {
+                    L->router_scale = falloc(c->hidden);
+                    st_read_f32(&m->S, key, L->router_scale, 0);
+                }
+                snprintf(key, sizeof(key), "model.layers.%d.router.per_expert_scale", l);
+                if (st_has(&m->S, key)) {
+                    L->per_expert_scale = falloc(c->n_experts);
+                    st_read_f32(&m->S, key, L->per_expert_scale, 0);
+                }
+            }
+        }
+        if (c->n_experts == 0 || c->gemma4_exact) {
             snprintf(key, sizeof(key), "model.layers.%d.mlp.gate_proj.weight", l);
-            load_weight(&m->S, key, &L->gate_proj, c->inter, c->hidden);
-            snprintf(key, sizeof(key), "model.layers.%d.mlp.up_proj.weight", l);
-            load_weight(&m->S, key, &L->up_proj, c->inter, c->hidden);
-            snprintf(key, sizeof(key), "model.layers.%d.mlp.down_proj.weight", l);
-            load_weight(&m->S, key, &L->down_proj, c->hidden, c->inter);
+            if (c->inter > 0 && (c->n_experts == 0 || st_has(&m->S, key))) {
+                L->has_dense_mlp = 1;
+                load_weight(&m->S, key, &L->gate_proj, c->inter, c->hidden);
+                snprintf(key, sizeof(key), "model.layers.%d.mlp.up_proj.weight", l);
+                load_weight(&m->S, key, &L->up_proj, c->inter, c->hidden);
+                snprintf(key, sizeof(key), "model.layers.%d.mlp.down_proj.weight", l);
+                load_weight(&m->S, key, &L->down_proj, c->hidden, c->inter);
+            }
         }
     }
 
     if (c->n_experts > 0) {
         int total_cap = expert_cap * c->n_layers;
         if (total_cap < 8) total_cap = 8;
+        if (c->n_experts >= 64 && total_cap > 240) total_cap = 240;
         m->expert_store = gemma4_expert_store_open(&m->S, c->n_layers, c->n_experts,
                                                    c->hidden, c->moe_inter,
                                                    total_cap, expert_drop);
@@ -794,7 +915,7 @@ static void load_gemma4_model(Model *m, const char *model_dir, int n_slots, int 
         m->slots[s].V = (float **)xcalloc((size_t)c->n_layers, sizeof(float *));
         for (int l = 0; l < c->n_layers; l++) {
             int slots = m->L[l].is_global ? c->max_t : c->sliding_window;
-            int kv_dim = c->n_kv_heads * m->L[l].head_dim;
+            int kv_dim = m->L[l].n_kv_heads * m->L[l].head_dim;
             m->slots[s].K[l] = falloc((int64_t)slots * kv_dim);
             m->slots[s].V[l] = falloc((int64_t)slots * kv_dim);
         }
@@ -814,8 +935,10 @@ static void gemma4_forward_batch(Model *m, int slot_idx, const int *tokens, int 
     int H = c->hidden;
     int max_hd = c->global_head_dim > c->head_dim ? c->global_head_dim : c->head_dim;
     int max_q_dim = c->n_heads * max_hd;
-    int max_kv_dim = c->n_kv_heads * max_hd;
-    int ffn_dim = (c->n_experts > 0) ? c->moe_inter : c->inter;
+    int max_kvh = c->n_global_kv_heads > c->n_kv_heads ? c->n_global_kv_heads : c->n_kv_heads;
+    int max_kv_dim = max_kvh * max_hd;
+    int ffn_dim = c->inter > c->moe_inter ? c->inter : c->moe_inter;
+    if (ffn_dim < 1) ffn_dim = 1;
 
     float *x        = falloc((int64_t)S * H);
     float *xb       = falloc((int64_t)S * H);
@@ -827,6 +950,7 @@ static void gemma4_forward_batch(Model *m, int slot_idx, const int *tokens, int 
     float *up       = falloc((int64_t)S * ffn_dim);
     float *mlp_act  = falloc((int64_t)S * ffn_dim);
     float *down     = falloc((int64_t)S * H);
+    float *h1       = (c->gemma4_exact && c->n_experts > 0) ? falloc((int64_t)S * H) : NULL;
     float *e_out    = (c->n_experts > 0) ? falloc(H) : NULL;
 
     float *r_logits = (c->n_experts > 0) ? falloc((int64_t)S * c->n_experts) : NULL;
@@ -839,23 +963,28 @@ static void gemma4_forward_batch(Model *m, int slot_idx, const int *tokens, int 
         w_embed_lookup(x + (int64_t)s * H, &m->embed, tokens[s], c->embed_scale);
     }
 
-    int kv_group = c->n_heads / c->n_kv_heads;
-    if (kv_group < 1) kv_group = 1;
-
     for (int l = 0; l < c->n_layers; l++) {
         Layer *L = &m->L[l];
         int hd = L->head_dim;
+        int kv_heads = L->n_kv_heads;
         int q_dim = c->n_heads * hd;
-        int kv_dim = c->n_kv_heads * hd;
+        int kv_dim = kv_heads * hd;
+        int kv_group = c->n_heads / kv_heads;
+        if (kv_group < 1) kv_group = 1;
         float rope_theta = L->is_global ? c->theta : c->local_theta;
+        float partial_rotary = L->is_global ? c->global_partial_rotary : c->local_partial_rotary;
 
         for (int s = 0; s < S; s++) {
-            rmsnorm_gemma(xb + (int64_t)s * H, x + (int64_t)s * H, L->in_ln, H, c->eps);
+            apply_rmsnorm(xb + (int64_t)s * H, x + (int64_t)s * H, L->in_ln, H, c->eps, c->gemma4_exact);
         }
 
         w_matmul(q, xb, &L->q_proj, S);
         w_matmul(k, xb, &L->k_proj, S);
-        w_matmul(v, xb, &L->v_proj, S);
+        if (L->has_v_proj) {
+            w_matmul(v, xb, &L->v_proj, S);
+        } else {
+            memcpy(v, k, (size_t)S * kv_dim * sizeof(float));
+        }
 
         for (int s = 0; s < S; s++) {
             int pos = pos0 + s;
@@ -865,13 +994,17 @@ static void gemma4_forward_batch(Model *m, int slot_idx, const int *tokens, int 
 
             for (int h = 0; h < c->n_heads; h++) {
                 float *qh = qs + h * hd;
-                rmsnorm_gemma(qh, qh, L->q_norm, hd, c->eps);
-                apply_rope_half(qh, pos, hd, rope_theta);
+                apply_rmsnorm(qh, qh, L->q_norm, hd, c->eps, c->gemma4_exact);
+                apply_rope_half(qh, pos, hd, rope_theta, partial_rotary);
             }
-            for (int h = 0; h < c->n_kv_heads; h++) {
+            for (int h = 0; h < kv_heads; h++) {
                 float *kh = ks + h * hd;
-                rmsnorm_gemma(kh, kh, L->k_norm, hd, c->eps);
-                apply_rope_half(kh, pos, hd, rope_theta);
+                apply_rmsnorm(kh, kh, L->k_norm, hd, c->eps, c->gemma4_exact);
+                apply_rope_half(kh, pos, hd, rope_theta, partial_rotary);
+                if (c->gemma4_exact) {
+                    float *vh = vs + h * hd;
+                    rmsnorm_exact(vh, vh, NULL, hd, c->eps);
+                }
             }
 
             int kv_slot = L->is_global ? pos : (pos % c->sliding_window);
@@ -930,24 +1063,64 @@ static void gemma4_forward_batch(Model *m, int slot_idx, const int *tokens, int 
         for (int s = 0; s < S; s++) {
             float *xbs = xb + (int64_t)s * H;
             float *xs = x + (int64_t)s * H;
-            rmsnorm_gemma(xbs, xbs, L->post_attn_ln, H, c->eps);
+            apply_rmsnorm(xbs, xbs, L->post_attn_ln, H, c->eps, c->gemma4_exact);
             #pragma omp simd
             for (int i = 0; i < H; i++) xs[i] += xbs[i];
-            rmsnorm_gemma(xbs, xs, L->pre_ffw_ln, H, c->eps);
         }
 
-        if (c->n_experts == 0) {
+        if (L->has_dense_mlp) {
+            for (int s = 0; s < S; s++) {
+                apply_rmsnorm(xb + (int64_t)s * H, x + (int64_t)s * H, L->pre_ffw_ln, H, c->eps, c->gemma4_exact);
+            }
             w_matmul(gate, xb, &L->gate_proj, S);
             w_matmul(up, xb, &L->up_proj, S);
             int64_t n_act = (int64_t)S * c->inter;
             #pragma omp simd
             for (int64_t i = 0; i < n_act; i++) mlp_act[i] = gelu_tanh(gate[i]) * up[i];
-            w_matmul(down, mlp_act, &L->down_proj, S);
-        } else {
+            float *dense_out = (c->n_experts > 0) ? h1 : down;
+            w_matmul(dense_out, mlp_act, &L->down_proj, S);
+            if (c->gemma4_exact && L->post_ffw_ln_1) {
+                for (int s = 0; s < S; s++) {
+                    float *hs = dense_out + (int64_t)s * H;
+                    rmsnorm_exact(hs, hs, L->post_ffw_ln_1, H, c->eps);
+                }
+            }
+        } else if (h1) {
+            memset(h1, 0, (size_t)S * H * sizeof(float));
+        }
+
+        if (c->n_experts > 0) {
             int E = c->n_experts;
             int K = c->top_k;
+            if (c->gemma4_exact) {
+                float inv_sqrt_h = 1.0f / sqrtf((float)H);
+                for (int s = 0; s < S; s++) {
+                    float *xbs = xb + (int64_t)s * H;
+                    const float *xs = x + (int64_t)s * H;
+                    rmsnorm_exact(xbs, xs, NULL, H, c->eps);
+                    if (L->router_scale) {
+                        #pragma omp simd
+                        for (int i = 0; i < H; i++) xbs[i] *= L->router_scale[i] * inv_sqrt_h;
+                    } else {
+                        #pragma omp simd
+                        for (int i = 0; i < H; i++) xbs[i] *= inv_sqrt_h;
+                    }
+                }
+            } else {
+                for (int s = 0; s < S; s++) {
+                    rmsnorm_gemma(xb + (int64_t)s * H, x + (int64_t)s * H, L->pre_ffw_ln, H, c->eps);
+                }
+            }
+
             w_matmul(r_logits, xb, &L->router, S);
             memset(down, 0, (size_t)S * H * sizeof(float));
+
+            if (c->gemma4_exact) {
+                const float *ln2 = L->pre_ffw_ln_2 ? L->pre_ffw_ln_2 : L->pre_ffw_ln;
+                for (int s = 0; s < S; s++) {
+                    rmsnorm_exact(xb + (int64_t)s * H, x + (int64_t)s * H, ln2, H, c->eps);
+                }
+            }
 
             int n_uniq = 0;
             for (int s = 0; s < S; s++) {
@@ -979,6 +1152,12 @@ static void gemma4_forward_batch(Model *m, int slot_idx, const int *tokens, int 
                     for (int k_i = 0; k_i < K; k_i++) wsum += picks[k_i].weight;
                     float winv = wsum > 1e-12f ? (1.0f / wsum) : 1.0f;
                     for (int k_i = 0; k_i < K; k_i++) picks[k_i].weight *= winv;
+                }
+                if (L->per_expert_scale) {
+                    for (int k_i = 0; k_i < K; k_i++) {
+                        int e = picks[k_i].expert;
+                        if (e >= 0 && e < E) picks[k_i].weight *= L->per_expert_scale[e];
+                    }
                 }
 
                 for (int k_i = 0; k_i < K; k_i++) {
@@ -1032,19 +1211,37 @@ static void gemma4_forward_batch(Model *m, int slot_idx, const int *tokens, int 
                 coli_expert_release(m->expert_store, &ev);
             }
             rt_trace_end();
+
+            if (c->gemma4_exact && L->post_ffw_ln_2) {
+                for (int s = 0; s < S; s++) {
+                    float *ds = down + (int64_t)s * H;
+                    rmsnorm_exact(ds, ds, L->post_ffw_ln_2, H, c->eps);
+                }
+            }
+            if (L->has_dense_mlp && h1) {
+                int64_t tot = (int64_t)S * H;
+                #pragma omp simd
+                for (int64_t i = 0; i < tot; i++) down[i] += h1[i];
+            }
         }
 
         for (int s = 0; s < S; s++) {
             float *ds = down + (int64_t)s * H;
             float *xs = x + (int64_t)s * H;
-            rmsnorm_gemma(ds, ds, L->post_ffw_ln, H, c->eps);
-            #pragma omp simd
-            for (int i = 0; i < H; i++) xs[i] += ds[i];
+            apply_rmsnorm(ds, ds, L->post_ffw_ln, H, c->eps, c->gemma4_exact);
+            if (c->gemma4_exact) {
+                float ls = L->layer_scalar;
+                #pragma omp simd
+                for (int i = 0; i < H; i++) xs[i] = (xs[i] + ds[i]) * ls;
+            } else {
+                #pragma omp simd
+                for (int i = 0; i < H; i++) xs[i] += ds[i];
+            }
         }
     }
 
     /* Final norm + LM head on last token */
-    rmsnorm_gemma(xb, x + (int64_t)(S - 1) * H, m->final_norm, H, c->eps);
+    apply_rmsnorm(xb, x + (int64_t)(S - 1) * H, m->final_norm, H, c->eps, c->gemma4_exact);
     w_matmul(logits, xb, &m->lm_head, 1);
     if (c->final_softcap > 0.0f) {
         #pragma omp simd
@@ -1054,7 +1251,7 @@ static void gemma4_forward_batch(Model *m, int slot_idx, const int *tokens, int 
     }
 
     free(pkeys); free(uniq_e); free(sel_w); free(sel_ids); free(r_logits);
-    free(e_out); free(down); free(mlp_act); free(up); free(gate);
+    free(e_out); free(h1); free(down); free(mlp_act); free(up); free(gate);
     free(attn_out); free(v); free(k); free(q); free(xb); free(x);
 }
 
@@ -1080,7 +1277,9 @@ static void free_gemma4_model(Model *m) {
         for (int l = 0; l < m->c.n_layers; l++) {
             Layer *L = &m->L[l];
             free(L->in_ln); free(L->post_attn_ln); free(L->pre_ffw_ln); free(L->post_ffw_ln);
+            free(L->post_ffw_ln_1); free(L->pre_ffw_ln_2); free(L->post_ffw_ln_2);
             free(L->q_norm); free(L->k_norm);
+            free(L->router_scale); free(L->per_expert_scale);
             free_weight(&L->q_proj); free_weight(&L->k_proj);
             free_weight(&L->v_proj); free_weight(&L->o_proj);
             free_weight(&L->gate_proj); free_weight(&L->up_proj); free_weight(&L->down_proj);
